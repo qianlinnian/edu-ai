@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
 
 from core.course_helpers import get_course_or_404
+from core.background_jobs import enqueue_job_async
 from core.database import get_db
 from core.permissions import ensure_course_access, ensure_course_manager
 from core.security import get_current_user
@@ -24,7 +25,7 @@ from core.config import get_settings
 from models.exercise import ExerciseAttempt, ExercisePool, GeneratedExercise
 from models.learning import LearningAlert, StudentKnowledgeMastery
 from models.user import User, UserRole
-from workers.embedding_task import SUPPORTED_RESOURCE_TYPES, process_resource
+from workers.embedding_task import SUPPORTED_RESOURCE_TYPES
 
 router = APIRouter()
 settings = get_settings()
@@ -280,7 +281,7 @@ async def delete_course(
     db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
-    course = await get_course_or_404(db, course_id)
+    course = await get_course_or_404(db, course_id, for_update=True)
     ensure_course_manager(course=course, user=user)
 
     resources = (
@@ -517,7 +518,9 @@ async def upload_resource(
     if not file.filename:
         raise HTTPException(status_code=400, detail="Invalid file")
 
-    payload = await file.read()
+    payload = await file.read(32 * 1024 * 1024 + 1)
+    if len(payload) > 32 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="File exceeds the 32 MiB limit")
     if not payload:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
@@ -533,8 +536,8 @@ async def upload_resource(
             data=payload,
             content_type=file.content_type or "application/octet-stream",
         )
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to upload resource: {exc}") from exc
+    except Exception:
+        raise HTTPException(status_code=503, detail="Resource storage is unavailable") from None
 
     resource = CourseResource(
         course_id=course_id,
@@ -544,17 +547,23 @@ async def upload_resource(
         file_size=len(payload),
         processing_status="pending",
     )
-    db.add(resource)
-    await db.flush()
-    await db.refresh(resource)
-
+    committing = False
     try:
-        process_resource.apply_async(args=[resource.id], countdown=1)
-    except Exception as exc:
-        resource.processing_status = "failed"
-        resource.processing_error = f"task dispatch failed: {exc}"
+        course = await get_course_or_404(db, course_id, for_update=True)
+        ensure_course_manager(course=course, user=user)
+        db.add(resource)
+        await db.flush()
+        await enqueue_job_async(db, kind="resource_embedding", target_id=resource.id, course_id=course_id)
+        committing = True
         await db.commit()
-        raise HTTPException(status_code=500, detail=f"Failed to process resource: {exc}") from exc
+    except Exception:
+        await db.rollback()
+        if not committing:
+            try:
+                remove_object(object_name=object_name)
+            except Exception:
+                pass
+        raise
 
     return {"id": resource.id, "name": resource.name, "message": "uploaded"}
 
@@ -566,7 +575,7 @@ async def delete_resource(
     db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
-    course = await get_course_or_404(db, course_id)
+    course = await get_course_or_404(db, course_id, for_update=True)
     ensure_course_manager(course=course, user=user)
     resource_result = await db.execute(
         select(CourseResource).where(CourseResource.id == resource_id, CourseResource.course_id == course_id)

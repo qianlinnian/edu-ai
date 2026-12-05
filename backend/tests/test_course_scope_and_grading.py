@@ -201,8 +201,8 @@ def test_failed_model_call_never_persists_a_guessed_grade(scoped_db, monkeypatch
     monkeypatch.setattr(grading_task, "_grade_submission_content", fail)
     result = grading_task.grade_submission.run(submission.id)
     s.db.expire_all()
-    assert result["status"] == "failed" and "private" not in str(result)
-    assert s.db.get(Submission, submission.id).status == SubmissionStatus.FAILED
+    assert result["status"] == "queued" and "private" not in str(result)
+    assert s.db.get(Submission, submission.id).status == SubmissionStatus.PENDING
     assert s.db.scalar(select(func.count()).select_from(GradingResult)) == 0
     assert s.db.scalar(select(func.count()).select_from(StudentKnowledgeMastery)) == 0
 

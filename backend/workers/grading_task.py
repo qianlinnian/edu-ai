@@ -16,13 +16,14 @@ from core.config import get_settings
 from core.normalization import normalize_bounded_score, normalize_string_list
 from education.exercise_engine import DEFAULT_INITIAL_MASTERY, apply_mastery_update
 from models.agent import AgentInstance
-from models.assignment import Assignment, GradingResult, Submission, SubmissionAnnotation, SubmissionStatus
+from models.assignment import Assignment, Submission, SubmissionAnnotation, SubmissionStatus
 from models.course import KnowledgeUnit, ResourceChunk
 from models.learning import LearningAlert, StudentKnowledgeMastery
 from workers.celery_app import celery_app
 
 settings = get_settings()
-sync_engine = create_engine(settings.DATABASE_SYNC_URL)
+sync_engine = create_engine(settings.DATABASE_SYNC_URL, pool_pre_ping=True,
+                            connect_args={"connect_timeout": 5, "options": "-c statement_timeout=10000 -c lock_timeout=5000"})
 SyncSessionLocal = sessionmaker(bind=sync_engine)
 
 MAX_GRADING_CONTENT_CHARS = 12000
@@ -171,14 +172,16 @@ def _load_submission_file_text(file_path: str | None) -> tuple[str, str | None]:
 
         client = get_minio_client()
         response = client.get_object(settings.MINIO_BUCKET, file_path)
-        payload = response.read()
+        payload = response.read(32 * 1024 * 1024 + 1)
+        if len(payload) > 32 * 1024 * 1024:
+            return "", "Attachment exceeds the 32 MiB processing limit"
         file_type = _file_type_from_path(file_path)
         text = parse_resource_content(file_type, payload).strip()
         if not text:
             return "", f"Attachment {file_path} did not produce usable text"
         return text, None
-    except Exception as exc:
-        return "", f"Attachment {file_path} parsing failed: {exc}"
+    except Exception:
+        return "", "Attachment could not be parsed"
     finally:
         if response is not None:
             try:
@@ -209,7 +212,7 @@ def _build_grading_content(submission: Submission) -> tuple[str, str]:
 
 
 async def _retrieve_grading_context(*, assignment: Assignment, submission: Submission, db) -> str:
-    if db is None or assignment.course_id is None:
+    if assignment.course_id is None:
         return ""
 
     parts: list[str] = []
@@ -235,14 +238,17 @@ async def _retrieve_grading_context(*, assignment: Assignment, submission: Submi
         if not embeddings:
             raise RuntimeError("grading query embedding generation returned no vectors")
         query_embedding = embeddings[0]
-        result = db.execute(
-            select(ResourceChunk)
+        statement = (select(ResourceChunk)
             .where(ResourceChunk.course_id == assignment.course_id)
             .where(ResourceChunk.embedding.is_not(None))
             .order_by(ResourceChunk.embedding.cosine_distance(query_embedding))
             .limit(GRADING_CONTEXT_TOP_K)
         )
-        chunks = result.scalars().all()
+        if db is None:
+            with SyncSessionLocal() as reader:
+                chunks = [chunk.content for chunk in reader.execute(statement).scalars().all()]
+        else:
+            chunks = [chunk.content for chunk in db.execute(statement).scalars().all()]
     except Exception:
         return ""
     if not chunks:
@@ -250,7 +256,7 @@ async def _retrieve_grading_context(*, assignment: Assignment, submission: Submi
 
     parts: list[str] = []
     for index, chunk in enumerate(chunks, start=1):
-        parts.append(f"Course material {index}:\n{chunk.content}")
+        parts.append(f"Course material {index}:\n{chunk}")
     context = "\n\n".join(parts).strip()
     if len(context) > MAX_GRADING_CONTEXT_CHARS:
         context = context[:MAX_GRADING_CONTEXT_CHARS] + "\n\n[course material context truncated]"
@@ -494,12 +500,11 @@ async def _grade_with_llm(*, assignment: Assignment, submission: Submission, db=
         "You are EduAI's assignment grading agent. Grade according to the assignment, rubric, "
         "reference answer, related knowledge points, and student submission. Return only JSON."
     )
-    owns_session = db is None
-    if owns_session:
-        db = SyncSessionLocal()
-    llm_config = _resolve_course_llm_config(db, course_id=assignment.course_id)
-    if owns_session:
-        db.close()
+    if db is None:
+        with SyncSessionLocal() as reader:
+            llm_config = _resolve_course_llm_config(reader, course_id=assignment.course_id)
+    else:
+        llm_config = _resolve_course_llm_config(db, course_id=assignment.course_id)
 
     agent = GradingAgent(
         AgentConfig(
@@ -691,118 +696,22 @@ def _refresh_learning_alerts_sync(
     return created
 
 
-@celery_app.task(name="workers.grading_task.grade_submission")
+@celery_app.task(name="workers.grading_task.grade_submission", ignore_result=True,
+                 acks_late=True, reject_on_worker_lost=True, soft_time_limit=540, time_limit=600)
 def grade_submission(submission_id: int):
-    print(f"[Grading] start submission_id={submission_id}")
-
-    try:
-        with SyncSessionLocal() as db:
-            submission = db.execute(select(Submission).where(Submission.id == submission_id).with_for_update()).scalar_one_or_none()
-            if not submission:
-                return {"submission_id": submission_id, "status": "not_found"}
-
-            assignment = db.execute(
-                select(Assignment).where(Assignment.id == submission.assignment_id)
-            ).scalar_one_or_none()
-            if not assignment:
-                submission.status = SubmissionStatus.FAILED
-                db.commit()
-                return {"submission_id": submission_id, "status": "assignment_not_found"}
-
-            previous_status = submission.status
-            existing = db.execute(
-                select(GradingResult).where(GradingResult.submission_id == submission.id)
-            ).scalar_one_or_none()
-            if existing is not None or previous_status == SubmissionStatus.GRADED:
-                return {"submission_id": submission_id, "status": "already_graded", "first_success": False,
-                        "score": existing.score if existing is not None else None}
-            if previous_status != SubmissionStatus.PENDING:
-                return {"submission_id": submission_id, "status": "not_pending", "first_success": False}
-            first_success = True
-
-            submission.status = SubmissionStatus.GRADING
-            db.flush()
-
-            grading_payload = _grade_submission_content(assignment=assignment, submission=submission, db=db)
-
-            if existing:
-                existing.score = grading_payload["score"]
-                existing.max_score = grading_payload["max_score"]
-                existing.overall_comment = grading_payload["overall_comment"]
-                existing.strengths = grading_payload["strengths"]
-                existing.weaknesses = grading_payload["weaknesses"]
-                existing.knowledge_point_scores = grading_payload["knowledge_point_scores"]
-            else:
-                db.add(
-                    GradingResult(
-                        submission_id=submission.id,
-                        score=grading_payload["score"],
-                        max_score=grading_payload["max_score"],
-                        overall_comment=grading_payload["overall_comment"],
-                        strengths=grading_payload["strengths"],
-                        weaknesses=grading_payload["weaknesses"],
-                        knowledge_point_scores=grading_payload["knowledge_point_scores"],
-                    )
-                )
-
-            _write_annotations(
-                db,
-                submission_id=submission.id,
-                course_id=assignment.course_id,
-                annotations=grading_payload["annotations"],
-            )
-
-            if first_success:
-                _update_mastery_from_grading(
-                    db,
-                    student_id=submission.student_id,
-                    course_id=assignment.course_id,
-                    knowledge_point_scores=grading_payload["knowledge_point_scores"],
-                )
-                _refresh_learning_alerts_sync(
-                    db,
-                    course_id=assignment.course_id,
-                    student_id=submission.student_id,
-                )
-
-            submission.status = SubmissionStatus.GRADED
-            db.commit()
-
-            return {
-                "submission_id": submission_id,
-                "status": "graded",
-                "score": grading_payload["score"],
-                "source": grading_payload["source"],
-                "first_success": first_success,
-                "annotations": grading_payload["annotations"],
-                "annotations_count": len(grading_payload["annotations"]),
-                "knowledge_point_scores": grading_payload["knowledge_point_scores"],
-            }
-    except Exception:
-        with SyncSessionLocal() as db:
-            submission = db.execute(select(Submission).where(Submission.id == submission_id).with_for_update()).scalar_one_or_none()
-            if submission and submission.status != SubmissionStatus.GRADED:
-                existing = db.execute(select(GradingResult.id).where(GradingResult.submission_id == submission_id)).scalar_one_or_none()
-                if existing is None:
-                    submission.status = SubmissionStatus.FAILED
-                    db.commit()
-        return {"submission_id": submission_id, "status": "failed", "error_code": "grading_unavailable"}
+    from workers.job_task import enqueue_legacy
+    return enqueue_legacy(SyncSessionLocal, kind="submission_grade", target_id=submission_id)
 
 
-
-@celery_app.task(name="workers.grading_task.batch_grade")
+@celery_app.task(name="workers.grading_task.batch_grade", ignore_result=True)
 def batch_grade(assignment_id: int):
-    print(f"[Grading] batch assignment_id={assignment_id}")
-
+    from core.background_jobs import enqueue_job
     with SyncSessionLocal() as db:
-        submission_ids = db.execute(
-            select(Submission.id).where(
-                Submission.assignment_id == assignment_id,
-                Submission.status == SubmissionStatus.PENDING,
-            )
-        ).scalars().all()
-
-    for sid in submission_ids:
-        grade_submission.delay(sid)
-
-    return {"assignment_id": assignment_id, "status": "completed", "count": len(submission_ids)}
+        rows = db.execute(select(Submission.id, Assignment.course_id).join(
+            Assignment, Submission.assignment_id == Assignment.id).where(
+            Submission.assignment_id == assignment_id,
+            Submission.status == SubmissionStatus.PENDING)).all()
+        for row in rows:
+            enqueue_job(db, kind="submission_grade", target_id=row.id, course_id=row.course_id)
+        db.commit()
+    return {"assignment_id": assignment_id, "status": "queued", "count": len(rows)}

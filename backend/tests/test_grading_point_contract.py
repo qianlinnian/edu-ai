@@ -116,8 +116,9 @@ async def test_teacher_can_explicitly_retry_failed_assessment(scoped_db, monkeyp
     async def capability(*args, **kwargs):
         return type("Capability", (), {"has_grading": True})()
 
-    queued = []
     monkeypatch.setattr(assignments, "get_published_course_agent_capability", capability)
-    monkeypatch.setattr(assignments.grade_submission, "apply_async", lambda **kwargs: queued.append(kwargs))
     result = await assignments.enqueue_submission_grading(submission.id, s.adapter, s.teacher)
-    assert result["status"] == "pending" and len(queued) == 1
+    from models.background_job import BackgroundJob
+    from sqlalchemy import select
+    assert result["status"] == "pending"
+    assert s.db.scalar(select(BackgroundJob.target_id)) == submission.id

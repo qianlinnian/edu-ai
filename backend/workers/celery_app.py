@@ -17,6 +17,8 @@ celery_app.conf.update(
     timezone="Asia/Shanghai",
     enable_utc=True,
     task_track_started=True,
+    broker_connection_timeout=3,
+    broker_transport_options={"socket_connect_timeout": 3, "socket_timeout": 3},
     task_queues=(Queue("celery"), Queue("grading"), Queue("embedding")),
     task_routes={
         "workers.grading_task.*": {"queue": "grading"},
@@ -29,4 +31,5 @@ celery_app.autodiscover_tasks(["workers"])
 celery_app.conf.imports = (
     "workers.grading_task",
     "workers.embedding_task",
+    "workers.job_task",
 )

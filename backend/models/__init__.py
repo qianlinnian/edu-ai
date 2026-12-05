@@ -6,6 +6,7 @@ from models.learning import StudentKnowledgeMastery, LearningAlert
 from models.exercise import ExercisePool, GeneratedExercise, ExerciseAttempt
 from models.chat import ChatSession, ChatMessage
 from models.platform import PlatformConnection
+from models.background_job import BackgroundJob
 
 __all__ = [
     "User",
@@ -16,4 +17,5 @@ __all__ = [
     "ExercisePool", "GeneratedExercise", "ExerciseAttempt",
     "ChatSession", "ChatMessage",
     "PlatformConnection",
+    "BackgroundJob",
 ]

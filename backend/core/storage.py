@@ -4,6 +4,7 @@ from io import BytesIO
 
 from minio import Minio
 from minio.error import S3Error
+import urllib3
 
 from core.config import get_settings
 
@@ -16,6 +17,7 @@ def get_minio_client() -> Minio:
         access_key=settings.MINIO_ACCESS_KEY,
         secret_key=settings.MINIO_SECRET_KEY,
         secure=False,
+        http_client=urllib3.PoolManager(timeout=urllib3.Timeout(connect=5, read=30), retries=False),
     )
 
 

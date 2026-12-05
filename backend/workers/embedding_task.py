@@ -10,19 +10,19 @@ from docx import Document
 from openpyxl import load_workbook
 from PyPDF2 import PdfReader
 from pptx import Presentation
-from sqlalchemy import create_engine, delete, select
+from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 import pypdfium2 as pdfium
 
 from core.config import get_settings
 from core.storage import get_minio_client
-from models.course import CourseResource, ResourceChunk
 from workers.celery_app import celery_app
 
 from agent_core.llm_provider import get_llm_provider
 
 settings = get_settings()
-sync_engine = create_engine(settings.DATABASE_SYNC_URL)
+sync_engine = create_engine(settings.DATABASE_SYNC_URL, pool_pre_ping=True,
+                            connect_args={"connect_timeout": 5, "options": "-c statement_timeout=10000 -c lock_timeout=5000"})
 SyncSessionLocal = sessionmaker(bind=sync_engine)
 SUPPORTED_RESOURCE_TYPES = {"txt", "md", "py", "json", "csv", "pdf", "docx", "pptx", "xlsx"}
 
@@ -198,7 +198,6 @@ def ocr_pdf_content(payload: bytes) -> str:
     if not settings.DASHSCOPE_API_KEY:
         return ""
 
-    dashscope.api_key = settings.DASHSCOPE_API_KEY
     pdf = pdfium.PdfDocument(BytesIO(payload))
     texts: list[str] = []
 
@@ -217,6 +216,8 @@ def ocr_pdf_content(payload: bytes) -> str:
 
                 response = dashscope.MultiModalConversation.call(
                     model=settings.QWEN_VL_MODEL,
+                    api_key=settings.DASHSCOPE_API_KEY,
+                    timeout=settings.LLM_REQUEST_TIMEOUT_SECONDS,
                     messages=[
                         {
                             "role": "user",
@@ -227,15 +228,12 @@ def ocr_pdf_content(payload: bytes) -> str:
                         }
                     ],
                 )
-            except Exception as exc:
-                print(f"[Embedding][OCR] page={page_index + 1} failed before response: {exc}")
+            except Exception:
+                print(f"[Embedding][OCR] page={page_index + 1} request unavailable")
                 continue
 
             if response.status_code != 200:
-                print(
-                    f"[Embedding][OCR] page={page_index + 1} request failed: "
-                    f"{getattr(response, 'code', None)} {getattr(response, 'message', None)}"
-                )
+                print(f"[Embedding][OCR] page={page_index + 1} request failed")
                 continue
 
             try:
@@ -247,8 +245,8 @@ def ocr_pdf_content(payload: bytes) -> str:
                             page_text_parts.append(item["text"].strip())
                 elif isinstance(content, str):
                     page_text_parts.append(content.strip())
-            except Exception as exc:
-                print(f"[Embedding][OCR] page={page_index + 1} response parse failed: {exc}")
+            except Exception:
+                print(f"[Embedding][OCR] page={page_index + 1} response parse failed")
                 continue
 
             page_text = "\n".join(part for part in page_text_parts if part)
@@ -260,80 +258,30 @@ def ocr_pdf_content(payload: bytes) -> str:
     return "\n\n".join(texts)
 
 
-@celery_app.task(name="workers.embedding_task.process_resource")
+def prepare_resource(resource):
+    """Read, parse and embed without an open database session."""
+    client = get_minio_client()
+    response = client.get_object(settings.MINIO_BUCKET, resource.file_path)
+    try:
+        payload = response.read(32 * 1024 * 1024 + 1)
+    finally:
+        response.close()
+        response.release_conn()
+    if len(payload) > 32 * 1024 * 1024:
+        raise ValueError("Resource exceeds the 32 MiB processing limit")
+    content = ensure_readable_content(parse_resource_content(resource.file_type, payload), file_type=resource.file_type)
+    chunks = split_text(content)
+    if not chunks:
+        raise ValueError("No readable course content remained after chunking")
+    embeddings = generate_chunk_embeddings(chunks)
+    return chunks, embeddings
+
+
+@celery_app.task(name="workers.embedding_task.process_resource", ignore_result=True,
+                 acks_late=True, reject_on_worker_lost=True, soft_time_limit=540, time_limit=600)
 def process_resource(resource_id: int):
-    """处理课程资料并将其分块写入 resource_chunks。"""
-    print(f"[Embedding] 开始处理资料 resource_id={resource_id}")
-
-    with SyncSessionLocal() as db:
-        resource = db.execute(
-            select(CourseResource).where(CourseResource.id == resource_id)
-        ).scalar_one_or_none()
-        if not resource:
-            return {"resource_id": resource_id, "status": "not_found"}
-
-        try:
-            resource.processing_status = "processing"
-            resource.processing_error = None
-            resource.is_processed = False
-            db.commit()
-
-            client = get_minio_client()
-            response = client.get_object(settings.MINIO_BUCKET, resource.file_path)
-            try:
-                payload = response.read()
-            finally:
-                response.close()
-                response.release_conn()
-
-            content = ensure_readable_content(
-                parse_resource_content(resource.file_type, payload),
-                file_type=resource.file_type,
-            )
-            chunks = split_text(content)
-            if not chunks:
-                raise ValueError("No readable course content remained after chunking.")
-
-            chunk_embeddings = generate_chunk_embeddings(chunks)
-
-            db.execute(delete(ResourceChunk).where(ResourceChunk.resource_id == resource.id))
-
-            for index, chunk in enumerate(chunks):
-                db.add(
-                    ResourceChunk(
-                        resource_id=resource.id,
-                        course_id=resource.course_id,
-                        content=chunk,
-                        chunk_index=index,
-                        metadata_={
-                            "resource_name": resource.name,
-                            "file_type": resource.file_type,
-                            "object_name": resource.file_path,
-                        },
-                        embedding=chunk_embeddings[index] if index < len(chunk_embeddings) else None,
-                    )
-                )
-
-            resource.chunk_count = len(chunks)
-            resource.is_processed = True
-            resource.processing_status = "processed"
-            resource.processing_error = None
-            db.commit()
-            return {"resource_id": resource_id, "status": "processed", "chunk_count": len(chunks)}
-        except Exception as exc:
-            db.rollback()
-            resource = db.execute(
-                select(CourseResource).where(CourseResource.id == resource_id)
-            ).scalar_one_or_none()
-            if resource:
-                resource.chunk_count = 0
-                resource.is_processed = False
-                resource.processing_status = "failed"
-                resource.processing_error = str(exc)
-                db.commit()
-
-            print(f"[Embedding] 处理失败 resource_id={resource_id}: {exc}")
-            return {"resource_id": resource_id, "status": "failed", "error": str(exc)}
+    from workers.job_task import enqueue_legacy
+    return enqueue_legacy(SyncSessionLocal, kind="resource_embedding", target_id=resource_id)
 
 
 def normalize_text(content: str) -> str:

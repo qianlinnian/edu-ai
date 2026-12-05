@@ -140,6 +140,17 @@ $env:PYTHONPATH = (Get-Location).Path
 celery -A workers.celery_app worker --loglevel=info -P solo -Q celery,embedding,grading
 ```
 
+还需在单独终端启动持久任务派发器，并先运行 `alembic upgrade head`：
+
+```powershell
+conda activate edu
+backend\script\dispatcher.cmd
+```
+
+派发器轮询 PostgreSQL 的 `background_jobs`，再向 Celery 发送任务 ID。Redis 暂时不可用时，已接受的作业和资料仍保留排队意图；恢复后自动重派。仅启动 Worker 不会派发新任务。Docker Compose 已包含 `job-dispatcher` 服务。Windows 的 solo worker 不执行 Celery 的硬超时；开发时应保留派发器，以便租约过期后恢复任务。
+
+升级前应先暂停旧 API/Worker 的接收并等运行任务结束，再迁移并启动新进程。旧 pending/processing 且没有任何任务历史的数据，可审计后在 `backend` 执行 `python -m workers.dispatcher --reconcile-existing --once`；每次每类最多补录 100 条，不自动重试历史失败。
+
 ## 7. 启动前端
 
 首次安装依赖：
@@ -175,6 +186,7 @@ docker compose up -d
 | `minio` | 对象存储 |
 | `backend` | FastAPI 后端 |
 | `celery-worker` | 异步任务 Worker |
+| `job-dispatcher` | 持久任务派发与租约恢复 |
 
 注意：全 Docker 方式适合部署/演示。日常开发更推荐本地启动后端，因为修改代码后不需要重建镜像。
 

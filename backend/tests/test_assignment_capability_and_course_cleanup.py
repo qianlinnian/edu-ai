@@ -5,6 +5,9 @@ import pytest
 from api.routes import assignments, courses
 from core.agent_capability import CourseAgentCapability
 from models.assignment import Submission, SubmissionStatus
+from models.background_job import BackgroundJob
+from sqlalchemy import select
+from backend.tests.sqlite_support import seed_submission
 from models.user import UserRole
 
 
@@ -87,90 +90,39 @@ def make_capability(*, course_id: int, has_grading: bool):
 
 
 @pytest.mark.asyncio
-async def test_submit_assignment_skips_grading_when_capability_disabled(monkeypatch):
-    db = FakeDB()
-    assignment = make_assignment()
-    course = make_course(course_id=assignment.course_id)
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_submission_and_durable_grading_intent_match_capability(scoped_db, monkeypatch, enabled):
+    s = scoped_db
+    seed = seed_submission(s)
 
-    async def fake_get_assignment_course(db, assignment_id):
-        return assignment, course
+    async def capability(db, *, course_id):
+        return make_capability(course_id=course_id, has_grading=enabled)
 
-    async def fake_ensure_course_access(db, *, course, user):
-        return None
-
-    async def fake_capability(db, *, course_id: int):
-        return make_capability(course_id=course_id, has_grading=False)
-
-    queued = {"called": False}
-
-    class FakeGradeTask:
-        @staticmethod
-        def apply_async(*args, **kwargs):
-            queued["called"] = True
-
-    monkeypatch.setattr(assignments, "_get_course_for_assignment", fake_get_assignment_course)
-    monkeypatch.setattr(assignments, "ensure_course_access", fake_ensure_course_access)
-    monkeypatch.setattr(assignments, "get_published_course_agent_capability", fake_capability)
-    monkeypatch.setattr(assignments, "grade_submission", FakeGradeTask)
-
-    result = await assignments.submit_assignment(
-        assignment_id=assignment.id,
-        content="answer",
-        file=None,
-        db=db,
-        user=make_student(),
-    )
-
-    assert result["grading_enabled"] is False
-    assert result["status"] == SubmissionStatus.SUBMITTED.value
-    assert result["message"] == "Submission accepted; AI grading is disabled for this course"
-    assert queued["called"] is False
-    assert isinstance(db.added[0], Submission)
-    assert db.added[0].status == SubmissionStatus.SUBMITTED
+    monkeypatch.setattr(assignments, "get_published_course_agent_capability", capability)
+    result = await assignments.submit_assignment(seed.assignment_id, "answer", None, s.adapter, s.student)
+    job = s.db.scalar(select(BackgroundJob))
+    assert result["grading_enabled"] is enabled
+    assert result["status"] == ("pending" if enabled else "submitted")
+    if enabled:
+        assert job.target_id == result["id"] and job.course_id == s.a.id and job.state == "queued"
+    else:
+        assert job is None
 
 
 @pytest.mark.asyncio
-async def test_submit_assignment_queues_grading_when_capability_enabled(monkeypatch):
-    db = FakeDB()
-    assignment = make_assignment()
-    course = make_course(course_id=assignment.course_id)
+async def test_teacher_explicitly_queues_a_submitted_submission(scoped_db, monkeypatch):
+    s = scoped_db
+    submission = seed_submission(s)
+    submission.status = SubmissionStatus.SUBMITTED
+    s.db.commit()
 
-    async def fake_get_assignment_course(db, assignment_id):
-        return assignment, course
-
-    async def fake_ensure_course_access(db, *, course, user):
-        return None
-
-    async def fake_capability(db, *, course_id: int):
+    async def capability(db, *, course_id):
         return make_capability(course_id=course_id, has_grading=True)
 
-    queued = {"called": False, "submission_id": None}
-
-    class FakeGradeTask:
-        @staticmethod
-        def apply_async(*, args, countdown):
-            queued["called"] = True
-            queued["submission_id"] = args[0]
-
-    monkeypatch.setattr(assignments, "_get_course_for_assignment", fake_get_assignment_course)
-    monkeypatch.setattr(assignments, "ensure_course_access", fake_ensure_course_access)
-    monkeypatch.setattr(assignments, "get_published_course_agent_capability", fake_capability)
-    monkeypatch.setattr(assignments, "grade_submission", FakeGradeTask)
-
-    result = await assignments.submit_assignment(
-        assignment_id=assignment.id,
-        content="answer",
-        file=None,
-        db=db,
-        user=make_student(),
-    )
-
-    assert result["grading_enabled"] is True
-    assert result["status"] == SubmissionStatus.PENDING.value
-    assert result["message"] == "Submission accepted and grading queued"
-    assert queued["called"] is True
-    assert queued["submission_id"] == db.added[0].id
-    assert db.added[0].status == SubmissionStatus.PENDING
+    monkeypatch.setattr(assignments, "get_published_course_agent_capability", capability)
+    result = await assignments.enqueue_submission_grading(submission.id, s.adapter, s.teacher)
+    assert result["status"] == "pending"
+    assert s.db.scalar(select(BackgroundJob.target_id)) == submission.id
 
 
 @pytest.mark.asyncio
@@ -188,7 +140,7 @@ async def test_delete_course_removes_chat_records_before_agents(monkeypatch):
         ]
     )
 
-    async def fake_get_course(db, course_id):
+    async def fake_get_course(db, course_id, **kwargs):
         return make_course(course_id=course_id, teacher_id=7)
 
     monkeypatch.setattr(courses, "get_course_or_404", fake_get_course)
@@ -204,46 +156,3 @@ async def test_delete_course_removes_chat_records_before_agents(monkeypatch):
 
     assert chat_message_index < chat_session_index < agent_index
     assert result["message"] == "deleted"
-
-
-@pytest.mark.asyncio
-async def test_enqueue_submission_grading_requeues_submitted_submission(monkeypatch):
-    assignment = make_assignment()
-    course = make_course(course_id=assignment.course_id, teacher_id=7)
-    submission = Submission(
-        id=33,
-        assignment_id=assignment.id,
-        student_id=42,
-        content="answer",
-        status=SubmissionStatus.SUBMITTED,
-    )
-    db = FakeDB(results=[FakeResult(scalar=submission)])
-
-    async def fake_get_submission_context(db, submission_id):
-        return submission, assignment, course
-
-    async def fake_capability(db, *, course_id: int):
-        return make_capability(course_id=course_id, has_grading=True)
-
-    queued = {"called": False, "submission_id": None}
-
-    class FakeGradeTask:
-        @staticmethod
-        def apply_async(*, args, countdown):
-            queued["called"] = True
-            queued["submission_id"] = args[0]
-
-    monkeypatch.setattr(assignments, "_get_submission_context", fake_get_submission_context)
-    monkeypatch.setattr(assignments, "get_published_course_agent_capability", fake_capability)
-    monkeypatch.setattr(assignments, "grade_submission", FakeGradeTask)
-
-    result = await assignments.enqueue_submission_grading(
-        submission_id=submission.id,
-        db=db,
-        user=make_teacher(),
-    )
-
-    assert result["status"] == SubmissionStatus.PENDING.value
-    assert submission.status == SubmissionStatus.PENDING
-    assert queued["called"] is True
-    assert queued["submission_id"] == submission.id

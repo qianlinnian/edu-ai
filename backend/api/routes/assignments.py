@@ -7,14 +7,16 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.agent_capability import get_published_course_agent_capability
+from core.background_jobs import enqueue_job_async
+from core.course_helpers import get_course_or_404
 from core.database import get_db
 from core.permissions import ensure_course_access, ensure_course_manager, ensure_submission_access
 from core.security import get_current_user
 from core.storage import remove_object, upload_bytes
 from models.assignment import Assignment, GradingResult, Submission, SubmissionAnnotation, SubmissionStatus
 from models.course import Course, KnowledgeUnit
+from models.background_job import BackgroundJob
 from models.user import User, UserRole
-from workers.grading_task import grade_submission
 from workers.embedding_task import SUPPORTED_RESOURCE_TYPES
 
 router = APIRouter()
@@ -180,7 +182,9 @@ async def submit_assignment(
         if not suffix or suffix not in SUPPORTED_RESOURCE_TYPES:
             label = f".{suffix}" if suffix else file.filename
             raise HTTPException(status_code=400, detail=f"不支持该文件类型：{label}")
-        payload = await file.read()
+        payload = await file.read(32 * 1024 * 1024 + 1)
+        if len(payload) > 32 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="File exceeds the 32 MiB limit")
         if not payload:
             raise HTTPException(status_code=400, detail="Uploaded file cannot be empty")
         file_path = f"submissions/{assignment.id}/{user.id}/{uuid4().hex}_{file.filename}"
@@ -190,8 +194,8 @@ async def submit_assignment(
                 data=payload,
                 content_type=file.content_type or "application/octet-stream",
             )
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Failed to upload submission file: {exc}") from exc
+        except Exception:
+            raise HTTPException(status_code=503, detail="Submission storage is unavailable") from None
 
     submission = Submission(
         assignment_id=assignment.id,
@@ -201,22 +205,24 @@ async def submit_assignment(
         status=target_status,
     )
 
+    committing = False
     try:
+        course = await get_course_or_404(db, course.id, for_update=True)
+        await ensure_course_access(db, course=course, user=user)
         db.add(submission)
         await db.flush()
+        if grading_enabled:
+            await enqueue_job_async(db, kind="submission_grade", target_id=submission.id, course_id=course.id)
+        committing = True
         await db.commit()
-        await db.refresh(submission)
     except Exception:
         await db.rollback()
-        if file_path:
+        if file_path and not committing:
             try:
                 remove_object(object_name=file_path)
             except Exception:
                 pass
         raise
-
-    if grading_enabled:
-        grade_submission.apply_async(args=[submission.id], countdown=1)
 
     return {
         "id": submission.id,
@@ -306,6 +312,8 @@ async def enqueue_submission_grading(
     submission, _assignment, course = await _get_submission_context(db, submission_id)
     ensure_course_manager(course=course, user=user)
 
+    course = await get_course_or_404(db, course.id, for_update=True)
+    ensure_course_manager(course=course, user=user)
     submission = (await db.execute(select(Submission).where(Submission.id == submission_id)
                                   .with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
     if submission is None:
@@ -321,10 +329,12 @@ async def enqueue_submission_grading(
         raise HTTPException(status_code=409, detail="Current course agent has not enabled AI grading")
 
     submission.status = SubmissionStatus.PENDING
+    previous_job = (await db.execute(select(BackgroundJob.id).where(
+        BackgroundJob.kind == "submission_grade", BackgroundJob.target_id == submission.id,
+        BackgroundJob.state == "failed",
+    ).order_by(BackgroundJob.completed_at.desc(), BackgroundJob.id.desc()).limit(1))).scalar_one_or_none()
+    await enqueue_job_async(db, kind="submission_grade", target_id=submission.id, course_id=course.id, retry_of=previous_job)
     await db.commit()
-    await db.refresh(submission)
-
-    grade_submission.apply_async(args=[submission.id], countdown=1)
 
     return {
         "id": submission.id,

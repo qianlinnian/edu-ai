@@ -82,13 +82,13 @@ def _sample_payload(file_type: str) -> bytes:
 
 class _FakeMinioResponse:
     def __init__(self, payload: bytes):
-        self._payload = payload
+        self._stream = io.BytesIO(payload)
 
-    def read(self):
-        return self._payload
+    def read(self, size=-1):
+        return self._stream.read(size)
 
     def close(self):
-        return None
+        self._stream.close()
 
     def release_conn(self):
         return None
@@ -181,8 +181,8 @@ async def test_submit_assignment_returns_clear_upload_failure_prompt(monkeypatch
             user=SimpleNamespace(id=42, role=UserRole.STUDENT),
         )
 
-    assert exc.value.status_code == 500
-    assert exc.value.detail == "Failed to upload submission file: minio unavailable"
+    assert exc.value.status_code == 503
+    assert exc.value.detail == "Submission storage is unavailable"
 
 
 @pytest.mark.asyncio
