@@ -47,6 +47,8 @@ def locked_context(db, job_id):
     if meta is None:
         return None, None, None, None
     kind, course_id, target_id = meta
+    if kind == "object_delete":
+        return lock_job(db, job_id), None, None, None
     course = db.execute(
         select(Course)
         .where(Course.id == course_id)
@@ -105,6 +107,26 @@ def claim(sessions, job_id):
         if job.state in TERMINAL_JOB_STATES:
             return None, {"status": job.state}
         now = database_now(db)  # PostgreSQL transaction_timestamp can predate lock waits.
+        if job.kind == "object_delete":
+            token = claim_locked_job(job, now=now)
+            if token is None:
+                db.commit()
+                return None, {"status": job.state}
+            referenced = (
+                db.scalar(select(CourseResource.id).where(CourseResource.file_path == job.object_key).limit(1))
+                is not None
+            )
+            referenced = (
+                referenced
+                or db.scalar(select(Submission.id).where(Submission.file_path == job.object_key).limit(1)) is not None
+            )
+            if referenced:
+                finish_owned_job(job, token, "cancelled", now=now, error_code="object_still_referenced")
+                db.commit()
+                return None, {"status": "retained_reference"}
+            work = ClaimedJob(job.id, job.kind, token, SimpleNamespace(bucket=job.bucket, object_key=job.object_key))
+            db.commit()
+            return work, None
         if course is None or target is None:
             finish_locked_job(job, "cancelled", now=now, error_code="target_missing")
             db.commit()
@@ -138,6 +160,16 @@ def claim(sessions, job_id):
 
 
 def compute(work):
+    if work.kind == "object_delete":
+        from core.storage import get_minio_client
+        from minio.error import S3Error
+
+        try:
+            get_minio_client().remove_object(work.target.bucket, work.target.object_key)
+        except S3Error as exc:
+            if exc.code not in {"NoSuchBucket", "NoSuchKey", "NoSuchObject"}:
+                raise
+        return None
     if work.kind == "submission_grade":
         from workers.grading_task import _grade_submission_content
 
@@ -153,6 +185,13 @@ def finalize(sessions, work, result=None, *, failed=False):
         now = database_now(db)
         if job is None or not owns_lease(job, work.token, now=now):
             return {"status": "lease_lost"}
+        if job.kind == "object_delete":
+            if failed:
+                retry_locked_job(job, work.token, now=now, error_code="object_storage_unavailable")
+            else:
+                finish_owned_job(job, work.token, "succeeded", now=now)
+            db.commit()
+            return {"status": job.state}
         if course is None or target is None:
             finish_owned_job(job, work.token, "cancelled", now=now, error_code="target_missing")
             db.commit()

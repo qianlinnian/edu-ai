@@ -28,13 +28,17 @@ from models.background_job import BackgroundJob
 from workers.dispatcher import dispatch_once
 from core.database import Base
 from models.assignment import Assignment, GradingResult, Submission, SubmissionStatus
-from models.course import Course, KnowledgeUnit
+from models.course import Course, CourseResource, KnowledgeUnit
 from models.learning import StudentKnowledgeMastery
 from models.learning import LearningAlert
 from models.user import User, UserRole
 from workers import job_task
 from workers import dispatcher
 from celery import Celery
+from sqlalchemy import delete
+from io import BytesIO
+from core.storage import get_minio_client
+from minio.error import S3Error
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("EDUAI_TEST_POSTGRES") != "1", reason="Explicit PostgreSQL opt-in required"
@@ -207,6 +211,102 @@ def test_real_broker_outage_leaves_postgres_intent_recoverable(pg_jobs, monkeypa
             assert job.last_notify_error_code == "broker_unavailable"
     finally:
         unavailable.close()
+
+
+def test_last_reference_deletion_cannot_reuse_a_cleanup_that_is_being_cancelled(pg_business, monkeypatch):
+    sessions, _, submission_id, _ = pg_business
+    key = "legacy/shared-object.txt"
+    with sessions() as db:
+        course_id = db.scalar(select(Assignment.course_id).join(Submission).where(Submission.id == submission_id))
+        resource = CourseResource(course_id=course_id, name="shared.txt", file_type="txt", file_path=key)
+        db.add(resource)
+        db.flush()
+        resource_id = resource.id
+        first_id = enqueue_job(
+            db, kind="object_delete", course_id=course_id, target_id=None, bucket="integration-bucket", object_key=key
+        )
+        db.commit()
+    worker_locked, delete_started, inspect_references = Event(), Event(), Event()
+
+    def hold_after_worker_lock(db):
+        worker_locked.set()
+        assert inspect_references.wait(5)
+        return database_now(db)
+
+    monkeypatch.setattr(job_task, "database_now", hold_after_worker_lock)
+
+    def delete_last_reference():
+        with sessions() as db:
+            db.execute(delete(CourseResource).where(CourseResource.id == resource_id))
+            delete_started.set()
+            new_id = enqueue_job(
+                db,
+                kind="object_delete",
+                course_id=course_id,
+                target_id=None,
+                bucket="integration-bucket",
+                object_key=key,
+            )
+            db.commit()
+            return new_id
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        worker = pool.submit(job_task.claim, sessions, first_id)
+        assert worker_locked.wait(5)
+        producer = pool.submit(delete_last_reference)
+        try:
+            assert delete_started.wait(5)
+            with pytest.raises(FutureTimeout):
+                producer.result(timeout=0.1)
+        finally:
+            inspect_references.set()
+        assert worker.result(timeout=5)[1]["status"] == "retained_reference"
+        new_id = producer.result(timeout=5)
+    assert new_id != first_id
+    with sessions() as db:
+        assert db.get(BackgroundJob, first_id).state == "cancelled"
+        assert db.get(BackgroundJob, new_id).state == "queued"
+        assert db.get(CourseResource, resource_id) is None
+
+
+@pytest.mark.skipif(os.environ.get("EDUAI_TEST_MINIO") != "1", reason="Explicit MinIO opt-in required")
+def test_real_minio_cleanup_uses_stored_bucket_and_is_idempotent(pg_business):
+    sessions, _, _, _ = pg_business
+    bucket = f"codex-test-{uuid4().hex}"
+    assert re.fullmatch(r"codex-test-[0-9a-f]{32}", bucket)
+    client = get_minio_client()
+    created = False
+    try:
+        client.make_bucket(bucket)
+        created = True
+        client.put_object(bucket, "only-test-object.txt", BytesIO(b"integration object"), length=18)
+        with sessions() as db:
+            job_id = enqueue_job(
+                db,
+                kind="object_delete",
+                target_id=None,
+                course_id=None,
+                bucket=bucket,
+                object_key="only-test-object.txt",
+            )
+            db.commit()
+        assert job_task.execute_job(job_id, sessions=sessions)["status"] == "succeeded"
+        assert job_task.execute_job(job_id, sessions=sessions)["status"] == "succeeded"
+        with pytest.raises(S3Error) as exc:
+            client.stat_object(bucket, "only-test-object.txt")
+        assert exc.value.code == "NoSuchKey"
+        with sessions() as db:
+            absent_id = enqueue_job(
+                db, kind="object_delete", target_id=None, course_id=None, bucket=bucket, object_key="already-absent.txt"
+            )
+            db.commit()
+        assert job_task.execute_job(absent_id, sessions=sessions)["status"] == "succeeded"
+    finally:
+        if created:
+            assert re.fullmatch(r"codex-test-[0-9a-f]{32}", bucket)
+            for obj in client.list_objects(bucket, recursive=True):
+                client.remove_object(bucket, obj.object_name)
+            client.remove_bucket(bucket)
 
 
 def enqueue(db):

@@ -288,16 +288,18 @@ async def delete_course(
         await db.execute(select(CourseResource).where(CourseResource.course_id == course_id))
     ).scalars().all()
     resource_ids = [resource.id for resource in resources]
-    resource_paths = [resource.file_path for resource in resources]
+    resource_paths = [resource.file_path for resource in resources if resource.file_path]
 
     assignment_ids = (
         await db.execute(select(Assignment.id).where(Assignment.course_id == course_id))
     ).scalars().all()
     submission_ids: list[int] = []
+    submission_paths: list[str] = []
     if assignment_ids:
-        submission_ids = (
-            await db.execute(select(Submission.id).where(Submission.assignment_id.in_(assignment_ids)))
-        ).scalars().all()
+        submission_rows = (await db.execute(select(Submission.id, Submission.file_path)
+                           .where(Submission.assignment_id.in_(assignment_ids)))).all()
+        submission_ids = [row.id for row in submission_rows]
+        submission_paths = [row.file_path for row in submission_rows if row.file_path]
 
     if submission_ids:
         await db.execute(delete(SubmissionAnnotation).where(SubmissionAnnotation.submission_id.in_(submission_ids)))
@@ -337,7 +339,8 @@ async def delete_course(
 
     await db.execute(delete(LearningAlert).where(LearningAlert.course_id == course_id))
     agent_ids = (
-        await db.execute(select(AgentInstance.id).where(AgentInstance.course_id == course_id))
+        await db.execute(select(AgentInstance.id).where(AgentInstance.course_id == course_id)
+                         .order_by(AgentInstance.id).with_for_update())
     ).scalars().all()
     session_ids = (
         await db.execute(select(ChatSession.id).where(ChatSession.course_id == course_id))
@@ -351,16 +354,13 @@ async def delete_course(
     await db.execute(delete(Enrollment).where(Enrollment.course_id == course_id))
     await db.execute(delete(Course).where(Course.id == course_id))
 
-    minio_deleted = 0
-    for path in resource_paths:
-        try:
-            remove_object(object_name=path)
-            minio_deleted += 1
-        except Exception:
-            pass
+    cleanup_paths = sorted(set(resource_paths + submission_paths))
+    for path in cleanup_paths:
+        await enqueue_job_async(db, kind="object_delete", target_id=None, course_id=course_id,
+                                bucket=settings.MINIO_BUCKET, object_key=path, payload={"reason": "course_deleted"})
 
     await db.commit()
-    return {"message": "deleted", "minio_deleted": minio_deleted}
+    return {"message": "deleted", "minio_deleted": 0, "cleanup_pending": len(cleanup_paths)}
 
 
 @router.post("/{course_id}/knowledge-units", response_model=KnowledgeUnitResponse)
@@ -587,15 +587,13 @@ async def delete_resource(
     await db.execute(delete(ResourceChunk).where(ResourceChunk.resource_id == resource.id))
     await db.execute(delete(CourseResource).where(CourseResource.id == resource.id))
 
-    minio_deleted = False
-    try:
-        remove_object(object_name=resource.file_path)
-        minio_deleted = True
-    except Exception:
-        minio_deleted = False
+    if resource.file_path:
+        await enqueue_job_async(db, kind="object_delete", target_id=None, course_id=course_id,
+                                bucket=settings.MINIO_BUCKET, object_key=resource.file_path,
+                                payload={"reason": "resource_deleted"})
 
     await db.commit()
-    return {"message": "deleted", "minio_deleted": minio_deleted}
+    return {"message": "deleted", "minio_deleted": False, "cleanup_pending": bool(resource.file_path)}
 
 
 

@@ -82,7 +82,10 @@ def matching_active_job(values):
         criteria.extend([BackgroundJob.bucket == values["bucket"], BackgroundJob.object_key == values["object_key"]])
     else:
         criteria.append(BackgroundJob.target_id == values["target_id"])
-    return select(BackgroundJob.id).where(*criteria)
+    statement = select(BackgroundJob.id).where(*criteria)
+    # Keep a cleanup producer's last-reference deletion atomic with the worker's
+    # global reference check. A cancelled conflict must be retried as a new job.
+    return statement.with_for_update() if values["kind"] == "object_delete" else statement
 
 
 def lock_job(db, job_id):
