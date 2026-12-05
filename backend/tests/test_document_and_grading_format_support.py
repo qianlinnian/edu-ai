@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import io
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from docx import Document
 from fastapi import HTTPException
+from openpyxl import Workbook
 from pptx import Presentation
+from PyPDF2 import PdfWriter
+from PyPDF2.generic import DictionaryObject, NameObject, DecodedStreamObject
 from starlette.datastructures import UploadFile
 
 from api.routes import assignments
@@ -14,37 +17,67 @@ from models.assignment import Submission, SubmissionStatus
 from models.user import UserRole
 from workers.embedding_task import parse_resource_content
 from workers.grading_task import _build_grading_content
+from workers.embedding_task import settings as parsing_settings
 
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+SAMPLE_MARKERS = {
+    "pdf": ("EduAI PDF parsing", "Independent fixture content"),
+    "docx": ("EduAI DOCX parsing", "Table concept", "Recursion base case"),
+    "xlsx": ("[Knowledge]", "Recursion", "85", "[Feedback]", "Check the base case"),
+    "pptx": ("EduAI PPTX Parsing", "Format coverage evidence for grading input."),
+}
+
+
+@pytest.fixture(autouse=True)
+def deterministic_pdf_settings(monkeypatch):
+    monkeypatch.setattr(parsing_settings, "PDF_TEXT_MIN_LENGTH", 20)
+    monkeypatch.setattr(parsing_settings, "PDF_TEXT_MIN_MEANINGFUL_RATIO", 0.5)
+    monkeypatch.setattr(parsing_settings, "DASHSCOPE_API_KEY", "")
 
 
 def _sample_payload(file_type: str) -> bytes:
+    """Build real, small documents without depending on local teaching materials."""
+    stream = io.BytesIO()
     if file_type == "pdf":
-        return (REPO_ROOT / "data" / "dataStructure" / "ds01.pdf").read_bytes()
-    if file_type == "docx":
-        return (
-            REPO_ROOT
-            / "data"
-            / "计算机科学与技术专业导论（实验报告）"
-            / "Excel实验报告-批改.docx"
-        ).read_bytes()
-    if file_type == "xlsx":
-        return (
-            REPO_ROOT
-            / "data"
-            / "计算机科学与技术专业导论（实验报告）"
-            / "Excel实验原始素材文件.xlsx"
-        ).read_bytes()
-    if file_type == "pptx":
-        stream = io.BytesIO()
+        writer = PdfWriter()
+        writer.add_blank_page(width=612, height=792)
+        page = writer.pages[0]
+        font = DictionaryObject({NameObject("/Type"): NameObject("/Font"),
+                                 NameObject("/Subtype"): NameObject("/Type1"),
+                                 NameObject("/BaseFont"): NameObject("/Helvetica")})
+        page[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): font}),
+        })
+        content = DecodedStreamObject()
+        content.set_data(b"BT /F1 12 Tf 72 720 Td (EduAI PDF parsing) Tj 0 -20 Td (Independent fixture content) Tj ET")
+        page[NameObject("/Contents")] = content
+        writer.write(stream)
+    elif file_type == "docx":
+        document = Document()
+        document.add_paragraph("EduAI DOCX parsing")
+        table = document.add_table(rows=1, cols=2)
+        table.cell(0, 0).text = "Table concept"
+        table.cell(0, 1).text = "Recursion base case"
+        document.save(stream)
+    elif file_type == "xlsx":
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Knowledge"
+        sheet.append(["Concept", "Score"])
+        sheet.append(["Recursion", 85])
+        sheet.append([None, None])
+        workbook.create_sheet("Feedback").append(["Check the base case"])
+        workbook.save(stream)
+        workbook.close()
+    elif file_type == "pptx":
         deck = Presentation()
         slide = deck.slides.add_slide(deck.slide_layouts[1])
         slide.shapes.title.text = "EduAI PPTX Parsing"
         slide.placeholders[1].text = "Format coverage evidence for grading input."
         deck.save(stream)
-        return stream.getvalue()
-    raise AssertionError(f"Unsupported test file type: {file_type}")
+    else:
+        raise AssertionError(f"Unsupported test file type: {file_type}")
+    return stream.getvalue()
 
 
 class _FakeMinioResponse:
@@ -69,14 +102,14 @@ class _FakeMinioClient:
         return _FakeMinioResponse(self._payload)
 
 
-@pytest.mark.parametrize("file_type", ["pdf", "docx", "pptx"])
+@pytest.mark.parametrize("file_type", ["pdf", "docx", "pptx", "xlsx"])
 def test_parse_resource_content_extracts_text_from_rbs_formats(file_type: str):
     payload = _sample_payload(file_type)
 
     text = parse_resource_content(file_type, payload).strip()
 
-    assert text
-    assert len(text) >= 20
+    for marker in SAMPLE_MARKERS[file_type]:
+        assert marker in text
 
 
 @pytest.mark.parametrize("file_type", ["pdf", "docx", "pptx", "xlsx"])
