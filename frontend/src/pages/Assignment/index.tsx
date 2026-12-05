@@ -255,8 +255,8 @@ export default function Assignment() {
       render: (_: unknown, row: Submission) => (
         <Space>
           <Button size="small" onClick={() => setSelectedSubmission(row)}>查看内容</Button>
-          {isTeacher && row.status === 'submitted' && agentCapability?.hasGrading && (
-            <Button size="small" type="primary" ghost onClick={() => void enqueueGrading(row.id)}>加入批改</Button>
+          {isTeacher && (row.status === 'submitted' || row.status === 'failed') && agentCapability?.hasGrading && (
+            <Button size="small" type="primary" ghost onClick={() => void enqueueGrading(row.id)}>{row.status === 'failed' ? '重试批改' : '加入批改'}</Button>
           )}
           {row.status !== 'submitted' && (
             <Button size="small" icon={<EyeOutlined />} onClick={() => navigate(`/grading/${row.id}`)}>查看批改</Button>

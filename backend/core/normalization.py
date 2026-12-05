@@ -66,15 +66,29 @@ def normalize_string_list(value: Any) -> list[str]:
     return [text] if text else []
 
 
-def normalize_bounded_score(value: Any, maximum: float) -> float:
+def normalize_bounded_score(value: Any, maximum: float, *, strict: bool = False) -> float:
+    limit = float(maximum)
+    if not isfinite(limit) or limit <= 0:
+        raise ValueError("Score maximum must be positive and finite")
     try:
+        if strict and isinstance(value, bool):
+            raise ValueError("Boolean values are not scores")
         if isinstance(value, str):
-            match = re.search(r"-?\d+(?:\.\d+)?", value)
-            numeric = float(match.group(0)) if match else 0.0
+            pattern = r"\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(?:分)?\s*"
+            match = re.fullmatch(pattern, value) if strict else re.search(r"-?\d+(?:\.\d+)?", value)
+            if strict and match is None:
+                raise ValueError("Grading output requires a numeric score")
+            numeric = float(match.group(1) if strict else match.group(0)) if match else 0.0
         else:
             numeric = float(value)
     except (TypeError, ValueError, OverflowError):
+        if strict:
+            raise ValueError("Grading output requires a finite numeric score") from None
         numeric = 0.0
     if not isfinite(numeric):
+        if strict:
+            raise ValueError("Grading output requires a finite numeric score")
         numeric = 0.0
-    return round(min(max(numeric, 0.0), float(maximum)), 2)
+    if strict and not 0 <= numeric <= limit:
+        raise ValueError("Grading score must be within the assignment's point range")
+    return round(min(max(numeric, 0.0), limit), 2)

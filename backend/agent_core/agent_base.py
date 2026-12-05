@@ -72,7 +72,7 @@ def _safe_json_array(raw_text: str) -> list[dict[str, Any]]:
     return extract_json_object_list(raw_text, list_key="exercises", error_message="LLM output must be a JSON array")
 
 
-def _normalize_dimension_scores(value: Any) -> dict[str, float]:
+def _normalize_dimension_scores(value: Any, *, max_score: float, limits: dict[str, float] | None = None) -> dict[str, float]:
     if not isinstance(value, dict):
         return {}
 
@@ -81,7 +81,9 @@ def _normalize_dimension_scores(value: Any) -> dict[str, float]:
         name = str(key or "").strip()
         if not name:
             continue
-        output[name] = normalize_bounded_score(raw_score, 100.0)
+        if limits is not None and name not in limits:
+            continue
+        output[name] = normalize_bounded_score(raw_score, limits[name] if limits is not None else max_score, strict=limits is not None)
     return output
 
 
@@ -186,7 +188,7 @@ def build_grading_rubric_guidance(
     }
 
 
-def normalize_agent_grading_result(data: dict[str, Any] | None, *, max_score: float) -> dict[str, Any]:
+def normalize_agent_grading_result(data: dict[str, Any] | None, *, max_score: float, dimensions: list[dict] | None = None) -> dict[str, Any]:
     """Normalize GradingAgent output into the contract used by downstream modules."""
 
     data = data if isinstance(data, dict) else {}
@@ -216,10 +218,12 @@ def normalize_agent_grading_result(data: dict[str, Any] | None, *, max_score: fl
     if not isinstance(knowledge_scores, dict):
         knowledge_scores = {}
 
-    dimension_scores = _normalize_dimension_scores(data.get("dimension_scores"))
+    limits = {item["name"]: float(item["max_score"]) for item in dimensions} if dimensions is not None else None
+    dimension_scores = _normalize_dimension_scores(data.get("dimension_scores"), max_score=max_score, limits=limits)
+    total = round(sum(dimension_scores.values()), 2) if limits is not None and dimension_scores else data.get("score")
 
     return {
-        "score": normalize_bounded_score(data.get("score"), max_score),
+        "score": normalize_bounded_score(total, max_score),
         "max_score": max_score,
         "overall_comment": str(data.get("overall_comment") or data.get("comment") or "Automatic grading completed.").strip(),
         "dimension_scores": dimension_scores,
@@ -230,7 +234,7 @@ def normalize_agent_grading_result(data: dict[str, Any] | None, *, max_score: fl
             str(key): normalize_bounded_score(value, 100.0)
             for key, value in knowledge_scores.items()
         },
-        "source": str(data.get("source") or "llm"),
+        "source": "llm",
     }
 
 
@@ -422,7 +426,9 @@ class GradingAgent(EduAgentBase):
             },
         ]
         raw = await self._call_model(messages)
-        return normalize_agent_grading_result(_safe_json_object(raw), max_score=max_score)
+        parsed = _safe_json_object(raw)
+        parsed["score"] = normalize_bounded_score(parsed.get("score"), max_score, strict=True)
+        return normalize_agent_grading_result(parsed, max_score=max_score, dimensions=rubric_guidance["dimensions"])
 
 
 class ExerciseAgent(EduAgentBase):

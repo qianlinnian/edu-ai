@@ -2,7 +2,7 @@ from datetime import datetime
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,7 +12,7 @@ from core.permissions import ensure_course_access, ensure_course_manager, ensure
 from core.security import get_current_user
 from core.storage import remove_object, upload_bytes
 from models.assignment import Assignment, GradingResult, Submission, SubmissionAnnotation, SubmissionStatus
-from models.course import Course
+from models.course import Course, KnowledgeUnit
 from models.user import User, UserRole
 from workers.grading_task import grade_submission
 from workers.embedding_task import SUPPORTED_RESOURCE_TYPES
@@ -25,7 +25,7 @@ class AssignmentCreate(BaseModel):
     title: str
     description: str | None = None
     assignment_type: str = "text"
-    max_score: float = 100.0
+    max_score: float = Field(default=100.0, gt=0, le=10000, allow_inf_nan=False)
     rubric: dict | None = None
     reference_answer: str | None = None
     knowledge_points: list[int] | None = None
@@ -119,6 +119,13 @@ async def create_assignment(
     if not course:
         raise HTTPException(status_code=404, detail="Course not found")
     ensure_course_manager(course=course, user=user)
+
+    if data.knowledge_points:
+        valid_ids = set((await db.execute(select(KnowledgeUnit.id).where(
+            KnowledgeUnit.course_id == data.course_id, KnowledgeUnit.id.in_(data.knowledge_points),
+        ))).scalars().all())
+        if set(data.knowledge_points) - valid_ids:
+            raise HTTPException(status_code=400, detail="Knowledge points must belong to the current course")
 
     assignment = Assignment(**data.model_dump(), created_by=user.id)
     db.add(assignment)
@@ -299,8 +306,15 @@ async def enqueue_submission_grading(
     submission, _assignment, course = await _get_submission_context(db, submission_id)
     ensure_course_manager(course=course, user=user)
 
-    if submission.status != SubmissionStatus.SUBMITTED:
-        raise HTTPException(status_code=409, detail="Only submitted-but-ungraded submissions can be enqueued")
+    submission = (await db.execute(select(Submission).where(Submission.id == submission_id)
+                                  .with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
+    if submission is None:
+        raise HTTPException(status_code=404, detail="Submission not found")
+    if submission.status not in {SubmissionStatus.SUBMITTED, SubmissionStatus.FAILED, SubmissionStatus.PENDING}:
+        raise HTTPException(status_code=409, detail="Only ungraded submissions can be queued or explicitly retried")
+    existing_result = (await db.execute(select(GradingResult.id).where(GradingResult.submission_id == submission.id))).scalar_one_or_none()
+    if existing_result is not None:
+        raise HTTPException(status_code=409, detail="An existing formal grade cannot be overwritten by a retry")
 
     capability = await get_published_course_agent_capability(db, course_id=course.id)
     if not capability.has_grading:

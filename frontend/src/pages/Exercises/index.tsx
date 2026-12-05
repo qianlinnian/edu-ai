@@ -66,6 +66,8 @@ type AttemptResult = {
   score: number
   feedback: string
   alerts_refreshed?: number
+  correct_answer?: string | null
+  explanation?: string | null
 }
 
 type ExerciseMode = 'pool' | 'personalized'
@@ -508,7 +510,11 @@ export default function Exercises() {
                 type={currentResult.is_correct ? 'success' : 'warning'}
                 showIcon
                 message={currentResult.is_correct ? `回答正确` : `回答错误`}
-                description={currentResult.feedback}
+                description={<>
+                  <div>{currentResult.feedback}</div>
+                  {currentResult.correct_answer && <div>参考答案：{currentResult.correct_answer}</div>}
+                  {currentResult.explanation && <div>解析：{currentResult.explanation}</div>}
+                </>}
               />
             )}
 

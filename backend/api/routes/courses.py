@@ -372,6 +372,12 @@ async def create_knowledge_unit(
     course = await get_course_or_404(db, course_id)
     ensure_course_manager(course=course, user=user)
     payload = data.model_dump()
+    if data.parent_id is not None:
+        parent = (await db.execute(select(KnowledgeUnit.id).where(
+            KnowledgeUnit.id == data.parent_id, KnowledgeUnit.course_id == course_id,
+        ))).scalar_one_or_none()
+        if parent is None:
+            raise HTTPException(status_code=400, detail="Parent knowledge unit must belong to the current course")
     tags = payload.pop("tags", None)
     ku = KnowledgeUnit(**payload, tags={"values": tags} if tags else None, course_id=course_id)
     db.add(ku)

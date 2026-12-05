@@ -47,13 +47,16 @@ async def _filter_existing_knowledge_point_ids(
     db: AsyncSession,
     *,
     knowledge_point_ids: list[int],
+    course_id: int,
 ) -> list[int]:
     if not knowledge_point_ids:
         return []
 
-    existing = await db.execute(select(KnowledgeUnit.id).where(KnowledgeUnit.id.in_(knowledge_point_ids)))
+    existing = await db.execute(select(KnowledgeUnit.id).where(
+        KnowledgeUnit.id.in_(knowledge_point_ids), KnowledgeUnit.course_id == course_id,
+    ))
     existing_ids = {int(item) for item in existing.scalars().all()}
-    return [kp_id for kp_id in knowledge_point_ids if kp_id in existing_ids]
+    return [kp_id for kp_id in dict.fromkeys(knowledge_point_ids) if kp_id in existing_ids]
 
 
 def _judge_answer(exercise_type: ExerciseType, expected: str, actual: str) -> tuple[bool, float]:
@@ -149,6 +152,7 @@ async def create_attempt_and_update_mastery(
     await _update_mastery(
         db,
         student_id=student_id,
+        course_id=evaluation.course_id,
         knowledge_point_ids=evaluation.knowledge_point_ids,
         is_correct=evaluation.is_correct,
         score=evaluation.score,
@@ -162,6 +166,7 @@ async def _update_mastery(
     db: AsyncSession,
     *,
     student_id: int,
+    course_id: int,
     knowledge_point_ids: list[int],
     is_correct: bool,
     score: float,
@@ -169,6 +174,7 @@ async def _update_mastery(
     valid_knowledge_point_ids = await _filter_existing_knowledge_point_ids(
         db,
         knowledge_point_ids=knowledge_point_ids,
+        course_id=course_id,
     )
     if not valid_knowledge_point_ids:
         return
@@ -518,8 +524,6 @@ def _serialize_generated_exercise(item: GeneratedExercise, *, generation_method:
         "type": item.exercise_type,
         "question": item.question,
         "options": item.options,
-        "answer": item.answer,
-        "explanation": item.explanation,
         "difficulty": item.difficulty,
         "knowledge_point_ids": item.target_knowledge_points,
         "generated_exercise_id": item.id,
@@ -545,7 +549,9 @@ async def generate_targeted_exercises(
         student_id=student_id,
         knowledge_point_ids=knowledge_point_ids,
     )
-    target_kps = [int(item["id"]) for item in knowledge_context] or knowledge_point_ids
+    target_kps = [int(item["id"]) for item in knowledge_context]
+    if set(knowledge_point_ids) - set(target_kps):
+        raise ValueError("Knowledge points must belong to the current course")
     target_summary = [
         {
             "knowledge_unit_id": int(item["id"]),
@@ -573,6 +579,7 @@ async def generate_targeted_exercises(
         if llm_items:
             output: list[dict[str, Any]] = []
             for item in llm_items:
+                scoped_kps = [kp for kp in item["knowledge_point_ids"] if kp in set(target_kps)] or target_kps
                 generated = GeneratedExercise(
                     student_id=student_id,
                     course_id=course_id,
@@ -581,7 +588,7 @@ async def generate_targeted_exercises(
                     options=item["options"],
                     answer=item["answer"],
                     explanation=item["explanation"],
-                    target_knowledge_points=item["knowledge_point_ids"],
+                    target_knowledge_points=scoped_kps,
                     difficulty=item["difficulty"],
                 )
                 db.add(generated)

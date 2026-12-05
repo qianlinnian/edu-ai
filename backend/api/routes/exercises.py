@@ -118,16 +118,14 @@ async def generate_exercises(
     await ensure_course_access(db, course=course, user=user)
     await _ensure_exercise_generation_capability(db, course_id=data.course_id)
 
-    result = await generate_targeted_exercises(
-        db,
-        student_id=user.id,
-        course_id=data.course_id,
-        knowledge_point_ids=data.knowledge_point_ids or [],
-        exercise_type=data.exercise_type,
-        difficulty=data.difficulty,
-        count=data.count,
-        use_llm=data.use_llm,
-    )
+    try:
+        result = await generate_targeted_exercises(
+            db, student_id=user.id, course_id=data.course_id,
+            knowledge_point_ids=data.knowledge_point_ids or [], exercise_type=data.exercise_type,
+            difficulty=data.difficulty, count=data.count, use_llm=data.use_llm,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     knowledge_unit_name_map = await _load_knowledge_unit_name_map(db, course_id=data.course_id)
     exercises = [
         {
@@ -159,6 +157,8 @@ async def submit_attempt(
     """Submit attempt, auto-grade it, and update mastery."""
     if user.role != UserRole.STUDENT:
         raise HTTPException(status_code=403, detail="Only students can submit exercise attempts")
+    if not data.student_answer.strip():
+        raise HTTPException(status_code=400, detail="Please provide an answer before submitting")
 
     course_id = await _resolve_attempt_course_id(
         db=db,
@@ -184,12 +184,14 @@ async def submit_attempt(
 
     # Refresh weak-point alerts after each attempt.
     refreshed_alerts = 0
+    correct_answer = explanation = None
     course_id: int | None = None
     if attempt.exercise_id:
         exercise = (
             await db.execute(select(ExercisePool).where(ExercisePool.id == attempt.exercise_id))
         ).scalar_one_or_none()
         if exercise:
+            correct_answer, explanation = exercise.answer, exercise.explanation
             course_id = exercise.course_id
             refreshed_alerts = await refresh_learning_alerts(db, course_id=exercise.course_id, student_id=user.id)
     elif attempt.generated_exercise_id:
@@ -197,6 +199,7 @@ async def submit_attempt(
             await db.execute(select(GeneratedExercise).where(GeneratedExercise.id == attempt.generated_exercise_id))
         ).scalar_one_or_none()
         if generated:
+            correct_answer, explanation = generated.answer, generated.explanation
             course_id = generated.course_id
             refreshed_alerts = await refresh_learning_alerts(db, course_id=generated.course_id, student_id=user.id)
 
@@ -208,6 +211,8 @@ async def submit_attempt(
         "course_id": course_id,
         "mastery_updated": True,
         "alerts_refreshed": refreshed_alerts,
+        "correct_answer": correct_answer,
+        "explanation": explanation,
     }
 
 

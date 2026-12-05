@@ -10,10 +10,10 @@ from sqlalchemy import create_engine, delete, desc, select
 from sqlalchemy.orm import sessionmaker
 
 from agent_core.config import published_model_settings
-from agent_core.agent_base import AgentConfig, GradingAgent
+from agent_core.agent_base import AgentConfig, GradingAgent, build_grading_dimensions
 from agent_core.llm_provider import get_llm_provider
 from core.config import get_settings
-from core.normalization import extract_json_object, normalize_bounded_score, normalize_string_list
+from core.normalization import normalize_bounded_score, normalize_string_list
 from education.exercise_engine import DEFAULT_INITIAL_MASTERY, apply_mastery_update
 from models.agent import AgentInstance
 from models.assignment import Assignment, GradingResult, Submission, SubmissionAnnotation, SubmissionStatus
@@ -44,7 +44,7 @@ def _should_review_text_grading(*, assignment: Assignment, submission: Submissio
     content = (submission.content or "").strip()
     if len(content) < TEXT_GRADING_REVIEW_MIN_LENGTH:
         return False
-    score = float(grading_payload.get("score") or 0.0)
+    score = 100 * float(grading_payload.get("score") or 0.0) / float(assignment.max_score)
     return TEXT_GRADING_REVIEW_MIN_SCORE <= score < TEXT_GRADING_REVIEW_MAX_SCORE
 
 
@@ -115,52 +115,8 @@ def _apply_reference_answer_match_rule(
 
 
 def _build_dimension_definitions(assignment: Assignment) -> list[dict[str, Any]]:
-    rubric = assignment.rubric
-    max_score = float(assignment.max_score)
-
-    if isinstance(rubric, dict):
-        raw_dimensions = rubric.get("dimensions")
-        if isinstance(raw_dimensions, list):
-            output: list[dict[str, Any]] = []
-            for item in raw_dimensions:
-                if not isinstance(item, dict):
-                    continue
-                name = str(item.get("name") or item.get("id") or "").strip()
-                if not name:
-                    continue
-                dim_max = normalize_bounded_score(item.get("max_score"), max_score)
-                if dim_max <= 0:
-                    continue
-                output.append({"name": name, "max_score": dim_max})
-            if output:
-                return output
-
-        numeric_items: list[tuple[str, float]] = []
-        for key, raw_value in rubric.items():
-            if key in {"text", "dimensions"}:
-                continue
-            if isinstance(raw_value, (int, float)):
-                numeric_items.append((str(key).strip(), float(raw_value)))
-        total = sum(value for _, value in numeric_items if value > 0)
-        if total > 0:
-            scale = max_score / total
-            return [
-                {"name": name, "max_score": round(value * scale, 2)}
-                for name, value in numeric_items
-                if name and value > 0
-            ]
-
-    ratios = [("correctness", 0.6), ("completeness", 0.25), ("clarity", 0.15)]
-    output: list[dict[str, Any]] = []
-    remaining = round(max_score, 2)
-    for index, (name, ratio) in enumerate(ratios):
-        if index == len(ratios) - 1:
-            dim_max = round(remaining, 2)
-        else:
-            dim_max = round(max_score * ratio, 2)
-            remaining = round(remaining - dim_max, 2)
-        output.append({"name": name, "max_score": dim_max})
-    return output
+    return build_grading_dimensions(assignment.rubric, max_score=float(assignment.max_score),
+                                    assignment_type=assignment.assignment_type)
 
 
 def _normalize_dimension_scores(value: Any, *, assignment: Assignment) -> tuple[dict[str, float], float | None]:
@@ -175,7 +131,7 @@ def _normalize_dimension_scores(value: Any, *, assignment: Assignment) -> tuple[
         name = str(key or "").strip()
         if not name or name not in allowed:
             continue
-        score = normalize_bounded_score(raw_score, allowed[name])
+        score = normalize_bounded_score(raw_score, allowed[name], strict=True)
         output[name] = score
         total += score
 
@@ -183,18 +139,7 @@ def _normalize_dimension_scores(value: Any, *, assignment: Assignment) -> tuple[
 
 
 def _normalize_grading_score(raw_score: Any, *, max_score: float) -> float:
-    normalized = normalize_bounded_score(raw_score, 100.0)
-    if max_score != 100.0:
-        normalized = round((normalized / 100.0) * max_score, 2)
-    return normalize_bounded_score(normalized, max_score)
-
-
-def _calculate_score(*, content: str | None, has_file: bool, max_score: float) -> float:
-    base_score = 60.0
-    length_bonus = min((len((content or "").strip()) / 50.0), 30.0)
-    file_bonus = 10.0 if has_file else 0.0
-    score = min(max_score, base_score + length_bonus + file_bonus)
-    return round(max(score, 0.0), 2)
+    return normalize_bounded_score(raw_score, max_score, strict=True)
 
 
 def _knowledge_point_ids(value: list | None) -> list[int]:
@@ -438,27 +383,19 @@ def _standardize_grading_payload(
     assignment: Assignment,
     source: str,
     submission: Submission | None = None,
-    error: str | None = None,
 ) -> dict[str, Any]:
     data = data if isinstance(data, dict) else {}
     max_score = float(assignment.max_score)
-    fallback_score = (
-        _calculate_score(content=submission.content, has_file=bool(submission.file_path), max_score=max_score)
-        if submission is not None
-        else 0.0
-    )
     raw_score = data.get("score")
     dimension_scores, dimension_total = _normalize_dimension_scores(data.get("dimension_scores"), assignment=assignment)
     if dimension_total is not None:
         score = normalize_bounded_score(dimension_total, max_score)
     else:
-        score = _normalize_grading_score(raw_score, max_score=max_score) if raw_score is not None else fallback_score
+        score = _normalize_grading_score(raw_score, max_score=max_score)
     knowledge_point_ids = _knowledge_point_ids(assignment.knowledge_points)
     overall_comment = str(data.get("overall_comment") or data.get("comment") or "").strip()
     if not overall_comment:
         overall_comment = "Automatic grading completed."
-        if source == "fallback" and error:
-            overall_comment += f" LLM grading unavailable; rule fallback used: {error[:180]}"
 
     return {
         "score": score,
@@ -540,6 +477,8 @@ async def _review_text_grading_if_needed(
 
 async def _grade_with_llm(*, assignment: Assignment, submission: Submission, db=None) -> dict[str, Any]:
     content, warning_text = _build_grading_content(submission)
+    if not content.strip():
+        raise ValueError("Submission has no assessable content")
     file_note_parts: list[str] = []
     if submission.file_path:
         file_note_parts.append(f"Student submitted attachment: {submission.file_path}")
@@ -613,41 +552,9 @@ async def _grade_with_llm(*, assignment: Assignment, submission: Submission, db=
         course_material_context=course_material_context,
     )
 
-def _fallback_grading(*, assignment: Assignment, submission: Submission, error: str | None = None) -> dict[str, Any]:
-    score = _calculate_score(
-        content=submission.content,
-        has_file=bool(submission.file_path),
-        max_score=float(assignment.max_score),
-    )
-    data = {
-        "score": score,
-        "dimension_scores": {
-            "correctness": round(score * 0.6, 2),
-            "completeness": round(score * 0.25, 2),
-            "clarity": round(score - round(score * 0.6, 2) - round(score * 0.25, 2), 2),
-        },
-        "overall_comment": "Automatic fallback grading completed.",
-        "strengths": ["Submission format is complete"] if submission.content or submission.file_path else [],
-        "weaknesses": [] if score >= float(assignment.max_score) * 0.6 else ["Submission content is too short; add key steps, evidence, or examples"],
-        "annotations": [
-            {
-                "annotation_type": "suggestion",
-                "position": {"type": "text", "paragraph": 1, "quote": (submission.content or "")[:80]},
-                "content": "Add key steps, evidence, or examples to make the answer more complete.",
-                "severity": "medium",
-                "knowledge_point_id": None,
-            }
-        ] if score < float(assignment.max_score) * 0.6 else [],
-    }
-    if error:
-        data["overall_comment"] += f" LLM grading unavailable; rule fallback used: {error[:180]}"
-    return _standardize_grading_payload(data, assignment=assignment, submission=submission, source="fallback")
-
 def _grade_submission_content(*, assignment: Assignment, submission: Submission, db=None) -> dict[str, Any]:
-    try:
-        return asyncio.run(_grade_with_llm(assignment=assignment, submission=submission, db=db))
-    except Exception as exc:
-        return _fallback_grading(assignment=assignment, submission=submission, error=str(exc))
+    # A model or parsing failure is a failed assessment, never a guessed formal grade.
+    return asyncio.run(_grade_with_llm(assignment=assignment, submission=submission, db=db))
 
 
 def _write_annotations(db, *, submission_id: int, course_id: int, annotations: list[dict[str, Any]]) -> None:
@@ -690,6 +597,7 @@ def _update_mastery_from_grading(
     db,
     *,
     student_id: int,
+    course_id: int,
     knowledge_point_scores: dict[str, float],
 ) -> None:
     if not knowledge_point_scores:
@@ -702,7 +610,9 @@ def _update_mastery_from_grading(
         except (TypeError, ValueError):
             continue
 
-        knowledge_unit = db.execute(select(KnowledgeUnit.id).where(KnowledgeUnit.id == kp_id)).scalar_one_or_none()
+        knowledge_unit = db.execute(select(KnowledgeUnit.id).where(
+            KnowledgeUnit.id == kp_id, KnowledgeUnit.course_id == course_id,
+        )).scalar_one_or_none()
         if knowledge_unit is None:
             continue
 
@@ -787,7 +697,7 @@ def grade_submission(submission_id: int):
 
     try:
         with SyncSessionLocal() as db:
-            submission = db.execute(select(Submission).where(Submission.id == submission_id)).scalar_one_or_none()
+            submission = db.execute(select(Submission).where(Submission.id == submission_id).with_for_update()).scalar_one_or_none()
             if not submission:
                 return {"submission_id": submission_id, "status": "not_found"}
 
@@ -803,7 +713,12 @@ def grade_submission(submission_id: int):
             existing = db.execute(
                 select(GradingResult).where(GradingResult.submission_id == submission.id)
             ).scalar_one_or_none()
-            first_success = previous_status != SubmissionStatus.GRADED and existing is None
+            if existing is not None or previous_status == SubmissionStatus.GRADED:
+                return {"submission_id": submission_id, "status": "already_graded", "first_success": False,
+                        "score": existing.score if existing is not None else None}
+            if previous_status != SubmissionStatus.PENDING:
+                return {"submission_id": submission_id, "status": "not_pending", "first_success": False}
+            first_success = True
 
             submission.status = SubmissionStatus.GRADING
             db.flush()
@@ -841,6 +756,7 @@ def grade_submission(submission_id: int):
                 _update_mastery_from_grading(
                     db,
                     student_id=submission.student_id,
+                    course_id=assignment.course_id,
                     knowledge_point_scores=grading_payload["knowledge_point_scores"],
                 )
                 _refresh_learning_alerts_sync(
@@ -862,13 +778,16 @@ def grade_submission(submission_id: int):
                 "annotations_count": len(grading_payload["annotations"]),
                 "knowledge_point_scores": grading_payload["knowledge_point_scores"],
             }
-    except Exception as exc:
+    except Exception:
         with SyncSessionLocal() as db:
-            submission = db.execute(select(Submission).where(Submission.id == submission_id)).scalar_one_or_none()
-            if submission:
-                submission.status = SubmissionStatus.FAILED
-                db.commit()
-        return {"submission_id": submission_id, "status": "failed", "error": str(exc)}
+            submission = db.execute(select(Submission).where(Submission.id == submission_id).with_for_update()).scalar_one_or_none()
+            if submission and submission.status != SubmissionStatus.GRADED:
+                existing = db.execute(select(GradingResult.id).where(GradingResult.submission_id == submission_id)).scalar_one_or_none()
+                if existing is None:
+                    submission.status = SubmissionStatus.FAILED
+                    db.commit()
+        return {"submission_id": submission_id, "status": "failed", "error_code": "grading_unavailable"}
+
 
 
 @celery_app.task(name="workers.grading_task.batch_grade")

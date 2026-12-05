@@ -208,7 +208,6 @@ async def test_delete_course_removes_chat_records_before_agents(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_enqueue_submission_grading_requeues_submitted_submission(monkeypatch):
-    db = FakeDB()
     assignment = make_assignment()
     course = make_course(course_id=assignment.course_id, teacher_id=7)
     submission = Submission(
@@ -218,6 +217,7 @@ async def test_enqueue_submission_grading_requeues_submitted_submission(monkeypa
         content="answer",
         status=SubmissionStatus.SUBMITTED,
     )
+    db = FakeDB(results=[FakeResult(scalar=submission)])
 
     async def fake_get_submission_context(db, submission_id):
         return submission, assignment, course

@@ -7,7 +7,7 @@ import pytest
 from core.normalization import extract_json_object
 from models.assignment import Assignment, Submission
 from workers.grading_task import (
-    _fallback_grading,
+    _grade_submission_content,
     _resolve_course_llm_config,
     _grade_with_llm,
     _standardize_grading_payload,
@@ -59,7 +59,7 @@ def test_standardize_grading_payload_normalizes_core_fields() -> None:
 
     result = _standardize_grading_payload(
         {
-            "score": "95 分",
+            "score": "76 分",
             "comment": "批改完成",
             "strengths": "步骤比较完整",
             "weaknesses": None,
@@ -77,13 +77,13 @@ def test_standardize_grading_payload_normalizes_core_fields() -> None:
     assert result["source"] == "llm"
 
 
-def test_standardize_grading_payload_scales_raw_score_for_lower_than_100_max_score() -> None:
+def test_standardize_grading_payload_preserves_points_on_a_small_maximum() -> None:
     assignment = make_assignment(max_score=10.0)
 
     result = _standardize_grading_payload(
         {
-            "score": 50,
-            "overall_comment": "half credit on a 100-point scale",
+            "score": 5,
+            "overall_comment": "five points out of ten",
         },
         assignment=assignment,
         source="llm",
@@ -92,19 +92,19 @@ def test_standardize_grading_payload_scales_raw_score_for_lower_than_100_max_sco
     assert result["score"] == 5.0
 
 
-def test_standardize_grading_payload_scales_raw_score_for_higher_than_100_max_score() -> None:
+def test_standardize_grading_payload_preserves_points_on_a_large_maximum() -> None:
     assignment = make_assignment(max_score=120.0)
 
     result = _standardize_grading_payload(
         {
             "score": 90,
-            "overall_comment": "ninety on a 100-point scale",
+            "overall_comment": "ninety points out of one hundred twenty",
         },
         assignment=assignment,
         source="llm",
     )
 
-    assert result["score"] == 108.0
+    assert result["score"] == 90.0
 
 
 def test_standardize_grading_payload_normalizes_annotations_and_knowledge_scores() -> None:
@@ -162,21 +162,13 @@ def test_standardize_grading_payload_normalizes_annotations_and_knowledge_scores
     assert result["knowledge_point_scores"] == {"1": 72.5, "2": 100.0}
 
 
-def test_fallback_grading_uses_same_result_shape_as_llm() -> None:
-    assignment = make_assignment(max_score=100.0, knowledge_points=[1, 2])
-    submission = Submission(content="太短", file_path=None)
-
-    llm_result = _standardize_grading_payload({}, assignment=assignment, source="llm")
-    fallback_result = _fallback_grading(assignment=assignment, submission=submission, error="timeout")
-
-    assert set(fallback_result) == set(llm_result)
-    assert fallback_result["source"] == "fallback"
-    assert isinstance(fallback_result["score"], float)
-    assert isinstance(fallback_result["overall_comment"], str)
-    assert isinstance(fallback_result["strengths"], list)
-    assert isinstance(fallback_result["weaknesses"], list)
-    assert isinstance(fallback_result["annotations"], list)
-    assert isinstance(fallback_result["knowledge_point_scores"], dict)
+def test_failed_model_assessment_cannot_generate_a_length_based_formal_grade(monkeypatch) -> None:
+    async def unavailable(**kwargs):
+        raise TimeoutError("model unavailable")
+    monkeypatch.setattr("workers.grading_task._grade_with_llm", unavailable)
+    with pytest.raises(TimeoutError):
+        _grade_submission_content(assignment=make_assignment(max_score=20),
+                                  submission=Submission(content="long answer" * 100, file_path="unreadable.pdf"), db=object())
 
 
 def test_grade_with_llm_delegates_to_grading_agent_and_keeps_worker_contract(monkeypatch) -> None:
