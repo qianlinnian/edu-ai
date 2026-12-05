@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ReactFlow, {
   Background,
   Controls,
@@ -13,366 +13,17 @@ import ReactFlow, {
   Position,
 } from 'reactflow'
 import 'reactflow/dist/style.css'
-import { Alert, Button, Drawer, Form, Input, Select, Tag, message } from 'antd'
+import { Alert, Button, Drawer, Form, Input, InputNumber, Select, Tag, message } from 'antd'
 import { DeleteOutlined, EyeOutlined, PlayCircleOutlined, SaveOutlined } from '@ant-design/icons'
 import { agentAPI, courseAPI, getErrorMessage } from '../../services/api'
 
-const NODE_TYPES_CONFIG = [
-  { type: 'input_node', label: '用户输入', color: '#6366f1', icon: 'I', runtimeSupported: true },
-  { type: 'rag_node', label: '知识检索', color: '#00a8ff', icon: 'R', runtimeSupported: true },
-  { type: 'llm_node', label: 'LLM 对话', color: '#8b5cf6', icon: 'L', runtimeSupported: true },
-  { type: 'grading_node', label: '作业批改', color: '#f59e0b', icon: 'G', runtimeSupported: false },
-  { type: 'analytics_node', label: '学情分析', color: '#10b981', icon: 'A', runtimeSupported: false },
-  { type: 'exercise_node', label: '练习生成', color: '#ec4899', icon: 'E', runtimeSupported: false },
-  { type: 'output_node', label: '输出', color: '#52c41a', icon: 'O', runtimeSupported: true },
-]
-
-const NODE_TYPE_META = Object.fromEntries(NODE_TYPES_CONFIG.map((item) => [item.type, item]))
-const RUNTIME_NODE_TYPES = NODE_TYPES_CONFIG.filter((item) => item.runtimeSupported).map((item) => item.type)
-
-type CourseItem = {
-  id: number
-  name: string
-  code: string
-}
-
-type TemplateItem = {
-  id: number
-  name: string
-  description?: string
-}
-
-type AgentItem = {
-  id: number
-  name: string
-  description?: string | null
-  course_id: number
-  llm_provider: string
-  llm_model: string
-  is_active: boolean
-}
-
-type WorkflowItem = {
-  id: number
-  agent_id: number
-  name: string
-  description?: string | null
-  workflow_dag: {
-    nodes?: Node[]
-    edges?: Edge[]
-  }
-  is_active: boolean
-}
-
-type WorkflowValidation = {
-  saveErrors: string[]
-  publishErrors: string[]
-  warnings: string[]
-  summary: string[]
-  mapping: {
-    llmModel: string
-    topK: number
-    similarity: number
-    toolNames: string[]
-  }
-}
-
-type BuilderNodeType = typeof NODE_TYPES_CONFIG[number]['type']
-
-const MODEL_PROVIDER_MAP: Record<string, string> = {
-  'qwen-max': 'dashscope',
-  'qwen-vl-max': 'dashscope',
-  'text-embedding-v3': 'dashscope',
-  'glm-4': 'zhipu',
-  'deepseek-chat': 'deepseek',
-  'deepseek-reasoner': 'deepseek',
-}
-
-const MODEL_PROVIDER_PREFIX_MAP: Record<string, string> = {
-  qwen: 'dashscope',
-  glm: 'zhipu',
-  deepseek: 'deepseek',
-}
-
-const inferProviderFromModel = (model: string) => {
-  const normalized = String(model || '').trim().toLowerCase()
-  if (MODEL_PROVIDER_MAP[normalized]) return MODEL_PROVIDER_MAP[normalized]
-  for (const [prefix, provider] of Object.entries(MODEL_PROVIDER_PREFIX_MAP)) {
-    if (normalized.startsWith(prefix)) return provider
-  }
-  return 'dashscope'
-}
-
-const INIT_NODES: Node[] = [
-  { id: 'n1', type: 'custom', position: { x: 250, y: 40 }, data: { label: '用户输入', color: '#6366f1', icon: 'I', nodeType: 'input_node' } },
-  { id: 'n2', type: 'custom', position: { x: 250, y: 160 }, data: { label: '知识检索', color: '#00a8ff', icon: 'R', nodeType: 'rag_node', topK: 5, similarity: 0.7 } },
-  { id: 'n3', type: 'custom', position: { x: 250, y: 280 }, data: { label: 'LLM 对话', color: '#8b5cf6', icon: 'L', nodeType: 'llm_node', model: 'qwen-max' } },
-  { id: 'n4', type: 'custom', position: { x: 250, y: 400 }, data: { label: '输出', color: '#52c41a', icon: 'O', nodeType: 'output_node' } },
-]
-
-const INIT_EDGES: Edge[] = [
-  { id: 'e1-2', source: 'n1', target: 'n2', animated: true, style: { stroke: '#00a8ff' } },
-  { id: 'e2-3', source: 'n2', target: 'n3', animated: true, style: { stroke: '#8b5cf6' } },
-  { id: 'e3-4', source: 'n3', target: 'n4', animated: true, style: { stroke: '#52c41a' } },
-]
-
-function buildDefaultNodes(llmModel: string = 'qwen-max', selectedCourse?: number) {
-  return INIT_NODES.map((node) => ({
-    ...node,
-    position: { ...node.position },
-    data: {
-      ...node.data,
-      ...(node.data?.nodeType === 'rag_node' ? { course: selectedCourse ?? node.data?.course } : {}),
-      ...(node.data?.nodeType === 'llm_node' ? { model: llmModel } : {}),
-    },
-  }))
-}
-
-function ensureNodePosition(node: Node, index: number): Node {
-  const position = node.position && Number.isFinite(node.position.x) && Number.isFinite(node.position.y)
-    ? node.position
-    : { x: 280, y: 60 + index * 120 }
-  return {
-    ...node,
-    position,
-  }
-}
-
-function hydrateWorkflowNodes(nodes: Node[], agent: AgentItem, selectedCourse?: number) {
-  return nodes.map((rawNode, index) => {
-    const node = ensureNodePosition(rawNode, index)
-    const nodeType = String(node.data?.nodeType || '')
-    if (nodeType === 'llm_node' && !String(node.data?.model || '').trim()) {
-      return { ...node, data: { ...node.data, model: agent.llm_model || 'qwen-max' } }
-    }
-    if (nodeType === 'rag_node' && !node.data?.course && selectedCourse) {
-      return { ...node, data: { ...node.data, course: selectedCourse } }
-    }
-    return node
-  })
-}
-
-function buildDefaultEdges() {
-  return INIT_EDGES.map((edge) => ({
-    ...edge,
-    style: edge.style ? { ...edge.style } : edge.style,
-  }))
-}
-
-function buildTemplateNodes(nodeTypes: BuilderNodeType[], selectedCourse?: number) {
-  const uniqueNodeTypes = Array.from(new Set(nodeTypes))
-  const contains = (type: BuilderNodeType) => uniqueNodeTypes.includes(type)
-  const nextNodes: Node[] = []
-  const nextEdges: Edge[] = []
-  const mainChain: BuilderNodeType[] = ['input_node']
-
-  if (contains('rag_node')) mainChain.push('rag_node')
-  mainChain.push('llm_node', 'output_node')
-
-  mainChain.forEach((type, index) => {
-    const meta = NODE_TYPE_META[type]
-    nextNodes.push({
-      id: `tpl-${type}`,
-      type: 'custom',
-      position: { x: 280, y: 60 + index * 120 },
-      data: {
-        label: meta.label,
-        color: meta.color,
-        icon: meta.icon,
-        nodeType: type,
-        ...(type === 'rag_node' ? { topK: 5, similarity: 0.7, course: selectedCourse } : {}),
-        ...(type === 'llm_node' ? { model: 'qwen-max' } : {}),
-      },
-    })
-  })
-
-  for (let index = 0; index < mainChain.length - 1; index += 1) {
-    nextEdges.push({
-      id: `tpl-${mainChain[index]}-${mainChain[index + 1]}`,
-      source: `tpl-${mainChain[index]}`,
-      target: `tpl-${mainChain[index + 1]}`,
-      animated: true,
-      style: { stroke: NODE_TYPE_META[mainChain[index + 1]].color },
-    })
-  }
-
-  const sideNodeTypes = uniqueNodeTypes.filter((type) => !mainChain.includes(type))
-  sideNodeTypes.forEach((type, index) => {
-    const meta = NODE_TYPE_META[type]
-    nextNodes.push({
-      id: `tpl-${type}`,
-      type: 'custom',
-      position: { x: 40 + (index % 2) * 180, y: 120 + Math.floor(index / 2) * 120 },
-      data: {
-        label: meta.label,
-        color: meta.color,
-        icon: meta.icon,
-        nodeType: type,
-      },
-    })
-  })
-
-  return { nodes: nextNodes, edges: nextEdges }
-}
-
-const LOCAL_TEMPLATE_ITEMS: TemplateItem[] = [
-  {
-    id: 0,
-    name: '通用教学模板',
-  },
-]
-
-function buildWorkflowPayload(nodes: Node[], edges: Edge[]) {
-  return {
-    nodes: nodes.map((node) => ({
-      id: node.id,
-      type: 'custom',
-      position: node.position,
-      data: { ...node.data },
-    })),
-    edges: edges.map((edge) => ({
-      id: edge.id,
-      source: edge.source,
-      target: edge.target,
-      animated: edge.animated,
-      style: edge.style,
-    })),
-  }
-}
-
-function validateWorkflow(nodes: Node[], edges: Edge[], selectedCourse?: number): WorkflowValidation {
-  const saveErrors: string[] = []
-  const publishErrors: string[] = []
-  const warnings: string[] = []
-  const summary: string[] = []
-
-  const nodeMap = new Map<string, Node>()
-  const incoming = new Map<string, number>()
-  const outgoing = new Map<string, number>()
-  const typeCounts = new Map<string, number>()
-
-  for (const node of nodes) {
-    nodeMap.set(node.id, node)
-    incoming.set(node.id, 0)
-    outgoing.set(node.id, 0)
-    const nodeType = String(node.data?.nodeType || '')
-    typeCounts.set(nodeType, (typeCounts.get(nodeType) ?? 0) + 1)
-
-    if (!NODE_TYPE_META[nodeType]) {
-      saveErrors.push(`节点 ${node.id} 的类型未受支持`)
-      continue
-    }
-    if (nodeType === 'rag_node') {
-      const topK = Number(node.data?.topK)
-      const similarity = Number(node.data?.similarity)
-      const course = Number(node.data?.course ?? selectedCourse)
-      if (!Number.isInteger(topK) || topK <= 0) {
-        saveErrors.push(`RAG 节点 ${node.data?.label || node.id} 缺少有效的 Top-K`)
-      }
-      if (!Number.isFinite(similarity) || similarity < 0 || similarity > 1) {
-        saveErrors.push(`RAG 节点 ${node.data?.label || node.id} 的相似度阈值必须在 0 到 1 之间`)
-      }
-      if (!selectedCourse || course !== selectedCourse) {
-        saveErrors.push(`RAG 节点 ${node.data?.label || node.id} 必须绑定当前课程`)
-      }
-    }
-    if (nodeType === 'llm_node' && !String(node.data?.model || '').trim()) {
-      saveErrors.push(`LLM 节点 ${node.data?.label || node.id} 缺少模型配置`)
-    }
-    if (NODE_TYPE_META[nodeType] && !NODE_TYPE_META[nodeType].runtimeSupported) {
-      warnings.push(`${NODE_TYPE_META[nodeType].label} 节点当前作为前端能力开关保留，不进入 QA 运行时执行`)
-    }
-  }
-
-  for (const edge of edges) {
-    if (!nodeMap.has(edge.source) || !nodeMap.has(edge.target)) {
-      saveErrors.push(`连线 ${edge.id} 引用了不存在的节点`)
-      continue
-    }
-    if (edge.source === edge.target) {
-      saveErrors.push(`连线 ${edge.id} 不能连接到自身`)
-      continue
-    }
-    outgoing.set(edge.source, (outgoing.get(edge.source) ?? 0) + 1)
-    incoming.set(edge.target, (incoming.get(edge.target) ?? 0) + 1)
-  }
-
-  const inputNodes = nodes.filter((node) => node.data?.nodeType === 'input_node')
-  const ragNodes = nodes.filter((node) => node.data?.nodeType === 'rag_node')
-  const llmNodes = nodes.filter((node) => node.data?.nodeType === 'llm_node')
-  const outputNodes = nodes.filter((node) => node.data?.nodeType === 'output_node')
-
-  if (inputNodes.length !== 1) saveErrors.push('工作流必须且只能包含 1 个输入节点')
-  if (llmNodes.length !== 1) saveErrors.push('工作流必须且只能包含 1 个 LLM 节点')
-  if (outputNodes.length !== 1) saveErrors.push('工作流必须且只能包含 1 个输出节点')
-  if (ragNodes.length > 1) publishErrors.push('当前运行时最多支持 1 个 RAG 节点')
-
-  const startNodes = nodes.filter((node) => (incoming.get(node.id) ?? 0) === 0)
-  const endNodes = nodes.filter((node) => (outgoing.get(node.id) ?? 0) === 0)
-  if (startNodes.length === 0) saveErrors.push('工作流必须有起点')
-  if (endNodes.length === 0) saveErrors.push('工作流必须有终点')
-  if (inputNodes[0] && (incoming.get(inputNodes[0].id) ?? 0) !== 0) saveErrors.push('输入节点必须是起点')
-  if (outputNodes[0] && (outgoing.get(outputNodes[0].id) ?? 0) !== 0) saveErrors.push('输出节点必须是终点')
-
-  const adjacency = new Map<string, string[]>()
-  for (const node of nodes) {
-    adjacency.set(node.id, [])
-  }
-  for (const edge of edges) {
-    if (adjacency.has(edge.source) && nodeMap.has(edge.target) && edge.source !== edge.target) {
-      adjacency.get(edge.source)?.push(edge.target)
-    }
-  }
-
-  const hasPath = (sourceId?: string, targetId?: string) => {
-    if (!sourceId || !targetId) return false
-    const queue = [sourceId]
-    const visited = new Set<string>()
-    while (queue.length > 0) {
-      const current = queue.pop()!
-      if (current === targetId) return true
-      if (visited.has(current)) continue
-      visited.add(current)
-      adjacency.get(current)?.forEach((next) => queue.push(next))
-    }
-    return false
-  }
-
-  const inputId = inputNodes[0]?.id
-  const llmId = llmNodes[0]?.id
-  const outputId = outputNodes[0]?.id
-  if (inputId && llmId && !hasPath(inputId, llmId)) saveErrors.push('输入节点必须能到达 LLM 节点')
-  if (llmId && outputId && !hasPath(llmId, outputId)) saveErrors.push('LLM 节点必须能到达输出节点')
-  if (inputId && outputId && !hasPath(inputId, outputId)) saveErrors.push('工作流必须存在从输入到输出的完整路径')
-
-  const ragNode = ragNodes[0]
-  const llmNode = llmNodes[0]
-  const mapping = {
-    llmModel: String(llmNode?.data?.model || 'qwen-max'),
-    topK: Number(ragNode?.data?.topK ?? 5),
-    similarity: Number(ragNode?.data?.similarity ?? 0.7),
-    toolNames: ragNode ? ['rag'] : [],
-  }
-
-  summary.push(`节点数 ${nodes.length} / 连线数 ${edges.length}`)
-  summary.push(`节点类型 ${Array.from(typeCounts.entries()).map(([type, count]) => `${type}:${count}`).join(', ') || '无'}`)
-  summary.push(`运行时映射 QA 管线: input -> ${ragNode ? 'rag -> ' : ''}llm -> output`)
-  summary.push(`发布后生效方式：将工作流映射到 QA Agent 配置，不执行通用工作流引擎`)
-  summary.push(`当前运行时实际读取：LLM 模型、是否启用 RAG、Top-K；similarity 阈值当前仅随配置保存`)
-
-  const uiOnlyNodes = nodes.filter((node) => {
-    const nodeType = String(node.data?.nodeType || '')
-    return NODE_TYPE_META[nodeType] && !NODE_TYPE_META[nodeType].runtimeSupported
-  })
-  if (uiOnlyNodes.length > 0) {
-    warnings.push('存在 UI 能力节点：它们可以随 Agent 一起发布，用于前端功能开关，但不会被 QA 运行时逐节点执行。')
-  }
-  if (nodes.some((node) => !RUNTIME_NODE_TYPES.includes(String(node.data?.nodeType || '')))) {
-    warnings.push('当前运行时只支持 input/rag/llm/output 四类节点的发布映射。')
-  }
-
-  return { saveErrors, publishErrors, warnings, summary, mapping }
-}
+import {
+  NODE_TYPES_CONFIG, NODE_TYPE_META, LOCAL_TEMPLATE_ITEMS, defaultNodeData,
+  buildDefaultNodes, buildDefaultEdges, hydrateWorkflowNodes, buildTemplateNodes,
+  buildWorkflowPayload, validateWorkflow, inferProviderFromModel,
+  loadCourseAgent,
+  type CourseItem, type TemplateItem, type AgentItem, type WorkflowItem, type BuilderNodeType,
+} from './workflow'
 
 function CustomNode({ data }: { data: any }) {
   return (
@@ -382,7 +33,7 @@ function CustomNode({ data }: { data: any }) {
         borderRadius: 10,
         minWidth: 130,
         background: '#fff',
-        border: `2px solid ${data.color}`,
+        border: `2px solid ${data.executed ? '#52c41a' : data.color}`,
         boxShadow: '0 2px 8px rgba(0,0,0,0.10)',
         fontSize: 13,
         fontWeight: 600,
@@ -392,10 +43,14 @@ function CustomNode({ data }: { data: any }) {
         cursor: 'grab',
       }}
     >
-      <Handle type="target" position={Position.Top} style={{ background: data.color, width: 10, height: 10 }} />
+      {data.nodeType !== 'input_node' && <Handle type="target" position={Position.Top} style={{ background: data.color, width: 10, height: 10 }} />}
       <span style={{ fontSize: 18 }}>{data.icon}</span>
       <span style={{ color: data.color }}>{data.label}</span>
-      <Handle type="source" position={Position.Bottom} style={{ background: data.color, width: 10, height: 10 }} />
+      {data.nodeType === 'condition_node' ? <>
+        <Handle id="true" type="source" position={Position.Bottom} style={{ left: '25%', background: '#52c41a' }} />
+        <Handle id="false" type="source" position={Position.Bottom} style={{ left: '75%', background: '#ff4d4f' }} />
+        <span style={{ fontSize: 10 }}>是 / 否</span>
+      </> : data.nodeType !== 'output_node' && <Handle type="source" position={Position.Bottom} style={{ background: data.color, width: 10, height: 10 }} />}
     </div>
   )
 }
@@ -407,7 +62,7 @@ function makeNode(type: string, label: string, color: string, icon: string, x: n
     id: `${type}-${Date.now()}`,
     type: 'custom',
     position: { x, y },
-    data: { label, color, icon, nodeType: type },
+    data: defaultNodeData(type),
   }
 }
 
@@ -417,6 +72,11 @@ export default function AgentBuilder() {
   const [selectedNode, setSelectedNode] = useState<Node | null>(null)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [previewOpen, setPreviewOpen] = useState(false)
+  const [testMessage, setTestMessage] = useState('请解释本课程的核心概念')
+  const [testing, setTesting] = useState(false)
+  const [testError, setTestError] = useState('')
+  const testVersion = useRef(0)
+  const [testResult, setTestResult] = useState<{ response: string; trace: { node_id: string; label: string }[]; node_outputs: Record<string, unknown> } | null>(null)
   const [agentName, setAgentName] = useState('课程答疑 Agent')
   const [agentDescription, setAgentDescription] = useState('')
   const [selectedCourse, setSelectedCourse] = useState<number>()
@@ -428,6 +88,9 @@ export default function AgentBuilder() {
   const [saving, setSaving] = useState(false)
   const [currentAgentId, setCurrentAgentId] = useState<number | null>(null)
   const [currentWorkflowId, setCurrentWorkflowId] = useState<number | null>(null)
+  const [loadedCourseId, setLoadedCourseId] = useState<number | null>(null)
+  const [loadingCourseAgent, setLoadingCourseAgent] = useState(false)
+  const courseLoadVersion = useRef(0)
   const [form] = Form.useForm()
 
   const validation = useMemo(() => validateWorkflow(nodes, edges, selectedCourse), [edges, nodes, selectedCourse])
@@ -440,6 +103,32 @@ export default function AgentBuilder() {
     () => Array.from(new Set(nodes.map((node) => String(node.data?.nodeType || '')).filter(Boolean))),
     [nodes]
   )
+
+  useEffect(() => {
+    testVersion.current += 1
+    setTestResult(null)
+    setTestError('')
+  }, [nodes, edges, selectedCourse])
+
+  const handleTest = async () => {
+    setPreviewOpen(true)
+    if (!selectedCourse || loadedCourseId !== selectedCourse || loadingCourseAgent || !testMessage.trim()) return
+    if (validation.saveErrors.length || validation.publishErrors.length) {
+      setTestError(validation.saveErrors[0] || validation.publishErrors[0])
+      return
+    }
+    setTesting(true)
+    const version = testVersion.current
+    setTestError('')
+    setTestResult(null)
+    try {
+      const { data } = await agentAPI.previewWorkflow({ course_id: selectedCourse, message: testMessage,
+        workflow_dag: buildWorkflowPayload(nodes, edges) })
+      if (version === testVersion.current) setTestResult(data)
+    } catch (error) {
+      if (version === testVersion.current) setTestError(getErrorMessage(error, '工作流试运行失败'))
+    } finally { setTesting(false) }
+  }
 
   useEffect(() => {
     const loadBaseData = async () => {
@@ -469,18 +158,28 @@ export default function AgentBuilder() {
 
   useEffect(() => {
     if (!selectedCourse) return
+    const version = ++courseLoadVersion.current
+    const isCurrent = () => version === courseLoadVersion.current
+    setLoadingCourseAgent(true)
+    setLoadedCourseId(null)
+    setCurrentAgentId(null)
+    setCurrentWorkflowId(null)
+    setSelectedNode(null)
+    setDrawerOpen(false)
 
     const loadExistingAgent = async () => {
       try {
-        const { data } = await agentAPI.listInstances(selectedCourse)
-        const nextAgent = data.find((item: AgentItem) => item.is_active) ?? data[0] ?? null
+        const result = await loadCourseAgent(selectedCourse, agentAPI, isCurrent)
+        if (!result) return
+        const nextAgent = result.agent
+        setLoadedCourseId(selectedCourse)
 
         if (!nextAgent) {
           setCurrentAgentId(null)
           setCurrentWorkflowId(null)
           setAgentName('课程答疑 Agent')
           setAgentDescription('')
-          setNodes(buildDefaultNodes())
+          setNodes(buildDefaultNodes('qwen-max', selectedCourse))
           setEdges(buildDefaultEdges())
           return
         }
@@ -489,9 +188,7 @@ export default function AgentBuilder() {
         setAgentName(nextAgent.name)
         setAgentDescription(nextAgent.description || '')
 
-        const workflowResponse = await agentAPI.listWorkflows(nextAgent.id)
-        const nextWorkflow =
-          workflowResponse.data.find((item: WorkflowItem) => item.is_active) ?? workflowResponse.data[0] ?? null
+        const nextWorkflow = result.workflow
 
         if (!nextWorkflow) {
           setCurrentWorkflowId(null)
@@ -508,11 +205,14 @@ export default function AgentBuilder() {
         )
         setEdges(nextWorkflow.workflow_dag.edges?.length ? nextWorkflow.workflow_dag.edges : buildDefaultEdges())
       } catch (error) {
-        message.error(getErrorMessage(error, '加载现有 Agent 配置失败'))
+        if (isCurrent()) message.error(getErrorMessage(error, '加载现有 Agent 配置失败'))
+      } finally {
+        if (isCurrent()) setLoadingCourseAgent(false)
       }
     }
 
     void loadExistingAgent()
+    return () => { courseLoadVersion.current += 1 }
   }, [selectedCourse, setEdges, setNodes])
 
   const onConnect = useCallback(
@@ -524,12 +224,10 @@ export default function AgentBuilder() {
     (_: unknown, node: Node) => {
       setSelectedNode(node)
       setDrawerOpen(true)
+      form.resetFields()
       form.setFieldsValue({
-        label: node.data.label,
-        course: node.data.course ?? selectedCourse ?? 1,
-        topK: node.data.topK ?? 5,
-        similarity: node.data.similarity ?? 0.7,
-        model: node.data.model ?? 'qwen-max',
+        ...defaultNodeData(node.data.nodeType, selectedCourse),
+        ...node.data,
       })
     },
     [form, selectedCourse]
@@ -537,12 +235,15 @@ export default function AgentBuilder() {
 
   const addNode = (cfg: typeof NODE_TYPES_CONFIG[number]) => {
     const node = makeNode(cfg.type, cfg.label, cfg.color, cfg.icon, 100 + Math.random() * 300, 100 + Math.random() * 300)
+    node.data = defaultNodeData(cfg.type, selectedCourse)
     setNodes((currentNodes) => [...currentNodes, node])
   }
 
   const applyTemplate = () => {
-    const templateNodeTypes: BuilderNodeType[] = selectedTemplate === 0
-      ? ['input_node', 'rag_node', 'llm_node', 'grading_node', 'analytics_node', 'exercise_node', 'output_node']
+    const templateNodeTypes: BuilderNodeType[] = selectedTemplate === -1
+      ? ['input_node', 'grading_node', 'output_node']
+      : selectedTemplate === -2 ? ['input_node', 'analytics_node', 'llm_node', 'output_node']
+      : selectedTemplate === -3 ? ['input_node', 'exercise_node', 'output_node']
       : ['input_node', 'rag_node', 'llm_node', 'output_node']
     const nextGraph = buildTemplateNodes(templateNodeTypes, selectedCourse)
     setNodes(nextGraph.nodes)
@@ -562,11 +263,7 @@ export default function AgentBuilder() {
               ...node,
               data: {
                 ...node.data,
-                label: values.label,
-                course: values.course,
-                topK: values.topK,
-                similarity: values.similarity,
-                model: values.model,
+                ...values,
               },
             }
           : node
@@ -586,6 +283,10 @@ export default function AgentBuilder() {
   }
 
   const upsertAgent = async () => {
+    if (loadingCourseAgent || loadedCourseId !== selectedCourse) {
+      message.warning('请等待当前课程的 Agent 加载完成')
+      return null
+    }
     if (!selectedCourse) {
       message.warning('请先选择关联课程')
       return null
@@ -604,7 +305,7 @@ export default function AgentBuilder() {
       config: {
         agent_type: 'qa',
         workflow_mode: 'draft',
-        runtime_note: '保存阶段会持久化课程 Agent 的节点配置；发布后会把 QA 主链路映射为可运行配置，并把作业批改/学情分析/练习生成等节点保留为前端能力开关。当前实际运行不会逐节点执行，也不会把 similarity 阈值作为硬过滤规则执行。',
+        runtime_note: '草稿通过校验后发布为独立运行版本。',
         top_k: validation.mapping.topK,
         similarity_threshold: validation.mapping.similarity,
       },
@@ -623,8 +324,9 @@ export default function AgentBuilder() {
       }
     }
 
+    const { course_id: _courseId, ...updatePayload } = payload
     const response = agentIdToUse
-      ? await agentAPI.updateInstance(agentIdToUse, payload)
+      ? await agentAPI.updateInstance(agentIdToUse, updatePayload)
       : await agentAPI.createInstance(payload)
 
     const nextAgentId = response.data.id as number
@@ -731,7 +433,15 @@ export default function AgentBuilder() {
           <Select
             size="small"
             value={selectedCourse}
-            onChange={setSelectedCourse}
+            onChange={(courseId) => {
+              courseLoadVersion.current += 1
+              setLoadedCourseId(null)
+              setCurrentAgentId(null)
+              setCurrentWorkflowId(null)
+              setLoadingCourseAgent(true)
+              setSelectedCourse(courseId)
+            }}
+            disabled={saving || testing}
             style={{ width: 180 }}
             loading={loadingCourses}
             placeholder="选择课程"
@@ -755,13 +465,14 @@ export default function AgentBuilder() {
             {validation.saveErrors.length === 0 && validation.publishErrors.length === 0 ? '可发布' : '需发布前检查'}
           </Tag>
           <div style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
-            <Button icon={<SaveOutlined />} onClick={() => void handleSave()} loading={saving}>保存</Button>
+            <Button icon={<SaveOutlined />} onClick={() => void handleSave()} loading={saving} disabled={loadingCourseAgent || loadedCourseId !== selectedCourse || testing}>保存</Button>
             <Button icon={<PlayCircleOutlined />} type="primary" ghost onClick={() => setPreviewOpen(true)}>预览</Button>
             <Button
               icon={<EyeOutlined />}
               type="primary"
               onClick={() => void handlePublish()}
               loading={saving}
+              disabled={loadingCourseAgent || loadedCourseId !== selectedCourse || testing}
               style={{ background: 'linear-gradient(90deg,#00a8ff,#0078d7)', border: 'none' }}
             >
               发布
@@ -786,7 +497,10 @@ export default function AgentBuilder() {
 
         <div style={{ flex: 1, cursor: 'default', minHeight: 520 }}>
           <ReactFlow
-            nodes={nodes}
+            nodesDraggable={!testing}
+            nodesConnectable={!testing}
+            deleteKeyCode={testing ? null : 'Backspace'}
+            nodes={nodes.map((node) => ({ ...node, data: { ...node.data, executed: testResult?.trace.some((step) => step.node_id === node.id) } }))}
             edges={edges}
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
@@ -825,22 +539,44 @@ export default function AgentBuilder() {
                 <Form.Item label="Top-K 检索数" name="topK">
                   <Select options={[3, 5, 8, 10].map((value) => ({ value, label: `${value} 条` }))} />
                 </Form.Item>
-                <Form.Item label="相似度阈值（当前仅保存配置）" name="similarity">
+                <Form.Item label="最低相似度" name="similarity">
                   <Select options={[0.5, 0.6, 0.7, 0.8, 0.9].map((value) => ({ value, label: `${value}` }))} />
                 </Form.Item>
               </>
             )}
-            {selectedNode.data.nodeType === 'llm_node' && (
+            {['llm_node', 'grading_node', 'exercise_node'].includes(selectedNode.data.nodeType) && (<>
               <Form.Item label="模型" name="model">
                 <Select
                   options={[
                     { value: 'qwen-max', label: '通义千问 qwen-max' },
-                    { value: 'deepseek-chat', label: 'DeepSeek Chat' },
+                    { value: 'deepseek-flash', label: 'DeepSeek Flash' },
                     { value: 'glm-4', label: '智谱 GLM-4' },
                   ]}
                 />
               </Form.Item>
+              <Form.Item label="系统提示词" name="systemPrompt"><Input.TextArea rows={4} placeholder="留空使用课程助手提示词" /></Form.Item>
+              <Form.Item label="温度" name="temperature"><InputNumber min={0} max={2} step={0.1} /></Form.Item>
+              <Form.Item label="最大输出长度" name="maxTokens"><InputNumber min={1} max={16384} precision={0} /></Form.Item>
+              </>
             )}
+            {selectedNode.data.nodeType === 'condition_node' && <>
+              <Form.Item label="判断方式" name="condition"><Select options={[{ value: 'has_context', label: '检索到了课程资料' }, { value: 'contains', label: '上游文本包含关键词' }]} /></Form.Item>
+              <Form.Item label="关键词（包含判断时填写）" name="value"><Input /></Form.Item>
+              <Alert type="info" message="底部左侧出口为“是”，右侧出口为“否”，请分别连接。" />
+            </>}
+            {selectedNode.data.nodeType === 'grading_node' && <>
+              <Form.Item label="作业要求" name="description"><Input.TextArea rows={3} /></Form.Item>
+              <Form.Item label="评分标准" name="rubricText"><Input.TextArea rows={3} /></Form.Item>
+              <Form.Item label="参考答案" name="referenceAnswer"><Input.TextArea rows={3} /></Form.Item>
+              <Form.Item label="满分" name="maxScore"><InputNumber min={1} max={10000} /></Form.Item>
+              <Alert type="info" message="将上游文本作为待批改内容，返回评分结果；不写入正式作业成绩。" />
+            </>}
+            {selectedNode.data.nodeType === 'exercise_node' && <>
+              <Form.Item label="练习主题（留空使用上游文本）" name="topic"><Input /></Form.Item>
+              <Form.Item label="题目数量" name="count"><InputNumber min={1} max={10} precision={0} /></Form.Item>
+              <Form.Item label="难度" name="difficulty"><InputNumber min={1} max={5} precision={0} /></Form.Item>
+            </>}
+            {selectedNode.data.nodeType === 'analytics_node' && <Alert type="info" message="学生读取自己的学情；教师读取当前课程的汇总。身份由登录账号决定。" />}
             <Form.Item>
               <Button type="primary" block onClick={handleNodeConfigSave}>保存配置</Button>
             </Form.Item>
@@ -859,11 +595,24 @@ export default function AgentBuilder() {
         onClose={() => setPreviewOpen(false)}
       >
         <div style={{ display: 'grid', gap: 12 }}>
+          <Input.TextArea value={testMessage} onChange={(e) => setTestMessage(e.target.value)} rows={3} placeholder="输入试运行内容" />
+          <Button type="primary" icon={<PlayCircleOutlined />} loading={testing} disabled={!selectedCourse || !testMessage.trim() || saving || loadingCourseAgent || loadedCourseId !== selectedCourse} onClick={() => void handleTest()}>试运行当前画布</Button>
+          <div style={{ color: '#888' }}>不保存或发布草稿。试运行会实际调用所选模型。</div>
+          {testError && <Alert type="error" showIcon message={testError} />}
+          {testResult && <>
+            <div style={{ fontWeight: 600 }}>实际执行路径</div>
+            <div>{testResult.trace.map((step) => step.label).join(' → ')}</div>
+            <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{testResult.response}</pre>
+            {testResult.trace.map((step) => <details key={step.node_id}>
+              <summary>{step.label} · {step.node_id}</summary>
+              <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{typeof testResult.node_outputs[step.node_id] === 'string' ? String(testResult.node_outputs[step.node_id]) : JSON.stringify(testResult.node_outputs[step.node_id], null, 2)}</pre>
+            </details>)}
+          </>}
           <Alert
             type={validation.saveErrors.length === 0 && validation.publishErrors.length === 0 ? 'success' : 'warning'}
             showIcon
             message={validation.saveErrors.length === 0 && validation.publishErrors.length === 0 ? '当前工作流可发布' : '当前工作流需要处理以下问题'}
-            description="发布后会映射到 Agent 的 `config/tools/llm_model/top_k`，并保留非 QA 节点作为前端能力开关；不是执行一个通用 DAG 引擎。当前 similarity 阈值只做持久化记录，不作为硬过滤执行。"
+            description="发布后聊天会按连线依次执行节点。条件节点决定执行分支；未走到的节点不会运行。保存草稿后需重新发布才会影响聊天。"
           />
 
           <div>
@@ -874,7 +623,7 @@ export default function AgentBuilder() {
           </div>
 
           <div>
-            <div style={{ fontWeight: 600, marginBottom: 8 }}>发布映射</div>
+            <div style={{ fontWeight: 600, marginBottom: 8 }}>默认参数（每个节点可单独配置）</div>
             <div style={{ color: '#444', marginBottom: 6 }}>LLM 模型：{validation.mapping.llmModel}</div>
             <div style={{ color: '#444', marginBottom: 6 }}>检索 Top-K：{validation.mapping.topK}</div>
             <div style={{ color: '#444', marginBottom: 6 }}>相似度阈值：{validation.mapping.similarity}</div>

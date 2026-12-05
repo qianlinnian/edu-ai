@@ -214,7 +214,7 @@ async def test_send_message_stream_rolls_back_when_stream_fails(monkeypatch):
     events = parse_sse_events(payload)
 
     assert events[0] == {"type": "chunk", "content": "part-1"}
-    assert events[1] == {"type": "error", "detail": "stream failed"}
+    assert events[1] == {"type": "error", "code": "generation_failed", "detail": "回答生成失败，请稍后重试或联系课程管理员。"}
     assert db.commit_calls == 1
     assert db.rollback_calls == 1
 

@@ -1,13 +1,17 @@
 import json
+import logging
+from contextlib import aclosing
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import StreamingResponse
+from core.streaming import ClosingStreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from agent_core.agent_base import AgentConfig, QAAgent
+from agent_core.agent_base import AgentConfig, QAAgent as QAAgent
+from agent_core.factory import agent_config_from_instance, create_chat_agent
+from agent_core.graph_runtime import WorkflowAgent
 from core.database import get_db
 from core.permissions import ensure_course_access
 from core.security import get_current_user
@@ -17,6 +21,7 @@ from models.course import Course
 from models.user import User
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 class ChatRequest(BaseModel):
@@ -40,31 +45,7 @@ def _json_sse(payload: dict) -> str:
 
 
 def _agent_config(agent: AgentInstance, *, course_id: int) -> AgentConfig:
-    config = agent.config if isinstance(agent.config, dict) else {}
-    raw_top_k = config.get("top_k", 5)
-    try:
-        top_k = int(raw_top_k)
-    except (TypeError, ValueError):
-        top_k = 5
-    if top_k <= 0:
-        top_k = 5
-
-    raw_similarity = config.get("similarity_threshold")
-    try:
-        similarity_threshold = float(raw_similarity) if raw_similarity is not None else None
-    except (TypeError, ValueError):
-        similarity_threshold = None
-
-    return AgentConfig(
-        name=agent.name,
-        course_id=course_id,
-        system_prompt=agent.system_prompt,
-        llm_provider=agent.llm_provider,
-        llm_model=agent.llm_model,
-        tools=list(agent.tools or []),
-        top_k=top_k,
-        similarity_threshold=similarity_threshold,
-    )
+    return agent_config_from_instance(agent, course_id=course_id)
 
 
 async def _build_history_messages(session_id: int, db: AsyncSession) -> list[dict]:
@@ -86,6 +67,8 @@ async def _resolve_agent(*, data: ChatRequest, db: AsyncSession) -> AgentInstanc
         raise HTTPException(status_code=400, detail="Agent does not belong to this course")
     if not agent.is_active:
         raise HTTPException(status_code=409, detail="Agent is not active")
+    if (agent.config or {}).get("workflow_mode") == "draft":
+        raise HTTPException(status_code=409, detail="Agent workflow has not been published")
     return agent
 
 
@@ -173,12 +156,12 @@ async def _save_assistant_message(
 @router.post("/send")
 async def send_message(
     data: ChatRequest,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     agent, session, history = await _prepare_chat(data=data, db=db, user=user)
 
-    qa_agent = QAAgent(_agent_config(agent, course_id=data.course_id))
+    qa_agent = create_chat_agent(agent, course_id=data.course_id, context={"db": db, "user": user})
     response = await qa_agent.chat(
         query=data.message,
         history=history,
@@ -195,23 +178,29 @@ async def send_message(
 @router.post("/send-stream")
 async def send_message_stream(
     data: ChatRequest,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="request"),
     user: User = Depends(get_current_user),
 ):
     agent, session, history = await _prepare_chat(data=data, db=db, user=user)
+    qa_agent = create_chat_agent(agent, course_id=data.course_id, context={"db": db, "user": user})
     await db.commit()
-    qa_agent = QAAgent(_agent_config(agent, course_id=data.course_id))
 
     async def event_stream():
         chunks: list[str] = []
         try:
-            async for chunk in qa_agent.chat_stream(
-                query=data.message,
-                history=history,
-                context={"db": db},
-            ):
-                chunks.append(chunk)
-                yield _json_sse({"type": "chunk", "content": chunk})
+            if isinstance(qa_agent, WorkflowAgent):
+                async with aclosing(qa_agent.stream_events(data.message, history)) as stream:
+                    async for event in stream:
+                        if event["type"] == "chunk":
+                            chunks.append(event["content"])
+                        yield _json_sse(event)
+            else:
+                async with aclosing(qa_agent.chat_stream(
+                    query=data.message, history=history, context={"db": db},
+                )) as stream:
+                    async for chunk in stream:
+                        chunks.append(chunk)
+                        yield _json_sse({"type": "chunk", "content": chunk})
 
             assistant_msg = await _save_assistant_message(
                 db=db,
@@ -228,9 +217,10 @@ async def send_message_stream(
             )
         except Exception as exc:
             await db.rollback()
-            yield _json_sse({"type": "error", "detail": str(exc)})
+            logger.warning("Chat generation failed (%s)", type(exc).__name__)
+            yield _json_sse({"type": "error", "code": "generation_failed", "detail": "回答生成失败，请稍后重试或联系课程管理员。"})
 
-    return StreamingResponse(
+    return ClosingStreamingResponse(
         event_stream(),
         media_type="text/event-stream",
         headers={
@@ -244,7 +234,7 @@ async def send_message_stream(
 @router.get("/sessions", response_model=list[dict])
 async def list_sessions(
     course_id: int | None = None,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     query = select(ChatSession).where(ChatSession.user_id == user.id)
@@ -266,7 +256,7 @@ async def list_sessions(
 @router.get("/sessions/{session_id}/messages", response_model=list[ChatMessageResponse])
 async def get_session_messages(
     session_id: int,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     session_result = await db.execute(
@@ -290,7 +280,7 @@ async def get_session_messages(
 @router.delete("/sessions/{session_id}")
 async def delete_session(
     session_id: int,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     session_result = await db.execute(

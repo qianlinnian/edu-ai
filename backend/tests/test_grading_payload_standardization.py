@@ -212,11 +212,14 @@ def test_grade_with_llm_delegates_to_grading_agent_and_keeps_worker_contract(mon
         "workers.grading_task._retrieve_grading_context",
         lambda *, assignment, submission, db: asyncio.sleep(0, result=""),
     )
+    monkeypatch.setattr("workers.grading_task._resolve_course_llm_config", lambda db, **kwargs: {
+        "provider": "dashscope", "model": "qwen-max", "system_prompt": None, "source": "default",
+    })
     assignment = make_assignment(max_score=100.0, knowledge_points=[1])
     assignment.course_id = 7
     submission = Submission(content="answer", file_path=None)
 
-    result = asyncio.run(_grade_with_llm(assignment=assignment, submission=submission))
+    result = asyncio.run(_grade_with_llm(assignment=assignment, submission=submission, db=object()))
 
     assert captured["config"].course_id == 7
     assert captured["assignment_info"]["knowledge_points"] == [1]

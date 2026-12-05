@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 import json
+from contextlib import aclosing
 from abc import ABC
-from dataclasses import dataclass, field
 from typing import Any
 
+from langchain_core.output_parsers import StrOutputParser
+
+from agent_core.config import (
+    AgentConfig as AgentConfig,
+    DEFAULT_QA_SYSTEM_PROMPT as DEFAULT_QA_SYSTEM_PROMPT,
+    DEFAULT_GRADING_SYSTEM_PROMPT,
+)
+from agent_core.langchain_model import ProviderChatModel
 from agent_core.llm_provider import BaseLLMProvider, get_llm_provider
 from agent_core.rag_chain import get_context
 from core.normalization import (
@@ -16,29 +24,6 @@ from core.normalization import (
     normalize_string_list,
 )
 
-
-DEFAULT_QA_SYSTEM_PROMPT = (
-    "You are the EduAI course assistant. Answer accurately, concisely, and with clear next steps."
-)
-DEFAULT_GRADING_SYSTEM_PROMPT = (
-    "You are the EduAI grading assistant. Return structured grading output that can be rendered directly."
-)
-
-
-@dataclass
-class AgentConfig:
-    """Runtime configuration shared by all EduAI agents."""
-
-    name: str = "EduAgent"
-    course_id: int = 0
-    system_prompt: str = DEFAULT_QA_SYSTEM_PROMPT
-    llm_provider: str = "dashscope"
-    llm_model: str = "qwen-max"
-    temperature: float = 0.7
-    max_tokens: int = 2048
-    tools: list[str] = field(default_factory=list)
-    top_k: int = 5
-    similarity_threshold: float | None = None
 
 
 def sanitize_history(history: list[dict] | None, *, max_messages: int = 12) -> list[dict[str, str]]:
@@ -263,6 +248,21 @@ class EduAgentBase(ABC):
             self._llm = get_llm_provider(self.config.llm_provider, self.config.llm_model)
         return self._llm
 
+    def _model_chain(self, *, temperature: float | None = None):
+        return ProviderChatModel(provider=self.llm).bind(
+            temperature=self.config.temperature if temperature is None else temperature,
+            max_tokens=self.config.max_tokens,
+        ) | StrOutputParser()
+
+    async def _call_model(self, messages: list[dict], *, temperature: float | None = None) -> str:
+        return await self._model_chain(temperature=temperature).ainvoke(messages)
+
+    async def _stream_model(self, messages: list[dict]):
+        async with aclosing(self._model_chain().astream(messages)) as stream:
+            async for chunk in stream:
+                if chunk:
+                    yield chunk
+
     def register_tool(self, name: str, func, description: str = "") -> None:
         self._tools[name] = {"func": func, "description": description}
 
@@ -270,16 +270,15 @@ class EduAgentBase(ABC):
         messages = [{"role": "system", "content": self.config.system_prompt}]
         messages.extend(sanitize_history(history))
         messages.append({"role": "user", "content": query})
-        return await self.llm.chat(messages, temperature=self.config.temperature, max_tokens=self.config.max_tokens)
+        return await self._call_model(messages)
 
     async def chat_stream(self, query: str, history: list[dict] | None = None, context: dict | None = None):
         messages = [{"role": "system", "content": self.config.system_prompt}]
         messages.extend(sanitize_history(history))
         messages.append({"role": "user", "content": query})
-        async for chunk in self.llm.chat_stream(
-            messages, temperature=self.config.temperature, max_tokens=self.config.max_tokens
-        ):
-            yield chunk
+        async with aclosing(self._stream_model(messages)) as stream:
+            async for chunk in stream:
+                yield chunk
 
     async def grade(self, submission_content: str, assignment_info: dict) -> dict:
         return {
@@ -331,14 +330,13 @@ class QAAgent(EduAgentBase):
 
     async def chat(self, query: str, history: list[dict] | None = None, context: dict | None = None) -> str:
         messages = await self._build_messages(query=query, history=history, context=context)
-        return await self.llm.chat(messages, temperature=self.config.temperature, max_tokens=self.config.max_tokens)
+        return await self._call_model(messages)
 
     async def chat_stream(self, query: str, history: list[dict] | None = None, context: dict | None = None):
         messages = await self._build_messages(query=query, history=history, context=context)
-        async for chunk in self.llm.chat_stream(
-            messages, temperature=self.config.temperature, max_tokens=self.config.max_tokens
-        ):
-            yield chunk
+        async with aclosing(self._stream_model(messages)) as stream:
+            async for chunk in stream:
+                yield chunk
 
 
 class GradingAgent(EduAgentBase):
@@ -423,7 +421,7 @@ class GradingAgent(EduAgentBase):
                 ),
             },
         ]
-        raw = await self.llm.chat(messages, temperature=0.2, max_tokens=self.config.max_tokens)
+        raw = await self._call_model(messages)
         return normalize_agent_grading_result(_safe_json_object(raw), max_score=max_score)
 
 
@@ -440,11 +438,12 @@ class ExerciseAgent(EduAgentBase):
             {
                 "role": "system",
                 "content": (
+                    f"{self.config.system_prompt}\n"
                     "Return only a JSON array. Each item must contain question, options, answer, "
                     "explanation, knowledge_point_ids, difficulty."
                 ),
             },
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
         ]
-        raw = await self.llm.chat(messages, temperature=0.3, max_tokens=self.config.max_tokens)
+        raw = await self._call_model(messages)
         return _safe_json_array(raw)

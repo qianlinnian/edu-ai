@@ -10,6 +10,7 @@ from core.normalization import extract_json_value
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agent_core.config import published_model_settings
 from agent_core.llm_provider import get_llm_provider
 from core.config import get_settings
 from models.agent import AgentInstance
@@ -342,14 +343,10 @@ async def _get_active_course_agent_llm_config(db: AsyncSession, *, course_id: in
         )
     ).scalar_one_or_none()
 
-    provider = (
-        (agent.llm_provider or settings.DEFAULT_LLM_PROVIDER)
-        if agent is not None
-        else settings.DEFAULT_LLM_PROVIDER
-    )
-    provider = provider.strip().lower()
-    model = agent.llm_model.strip() if agent is not None and agent.llm_model and agent.llm_model.strip() else _default_model_for_provider(provider)
-    system_prompt = agent.system_prompt.strip() if agent is not None and agent.system_prompt else None
+    published = published_model_settings(agent) if agent is not None else {}
+    provider = (published.get("llm_provider") or settings.DEFAULT_LLM_PROVIDER).strip().lower()
+    model = (published.get("llm_model") or "").strip() or _default_model_for_provider(provider)
+    system_prompt = (published.get("system_prompt") or "").strip() or None
     return {
         "provider": provider,
         "model": model,

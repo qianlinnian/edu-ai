@@ -104,7 +104,7 @@ async def _resolve_attempt_course_id(
 @router.post("/generate")
 async def generate_exercises(
     data: ExerciseGenRequest,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     """Generate targeted exercises by student learning state and knowledge points."""
@@ -153,7 +153,7 @@ async def generate_exercises(
 @router.post("/attempt")
 async def submit_attempt(
     data: ExerciseAttemptRequest,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     """Submit attempt, auto-grade it, and update mastery."""
@@ -214,7 +214,7 @@ async def submit_attempt(
 @router.get("/pool")
 async def list_exercise_pool(
     course_id: int,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     """List course exercise pool."""

@@ -109,7 +109,7 @@ async def _get_submission_context(db: AsyncSession, submission_id: int) -> tuple
 
 @router.post("", response_model=AssignmentResponse)
 async def create_assignment(
-    data: AssignmentCreate, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)
+    data: AssignmentCreate, db: AsyncSession = Depends(get_db, scope="function"), user: User = Depends(get_current_user)
 ):
     if user.role not in {UserRole.TEACHER, UserRole.ADMIN}:
         raise HTTPException(status_code=403, detail="Teacher or admin access required")
@@ -130,7 +130,7 @@ async def create_assignment(
 @router.get("", response_model=list[AssignmentResponse])
 async def list_assignments(
     course_id: int,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     course_result = await db.execute(select(Course).where(Course.id == course_id))
@@ -150,7 +150,7 @@ async def submit_assignment(
     assignment_id: int,
     content: str = Form(None),
     file: UploadFile | None = File(None),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     if not content and not file:
@@ -226,7 +226,7 @@ async def submit_assignment(
 @router.get("/{assignment_id}/submissions", response_model=list[SubmissionResponse])
 async def list_submissions(
     assignment_id: int,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     assignment, course = await _get_course_for_assignment(db, assignment_id)
@@ -246,7 +246,7 @@ async def list_submissions(
 @router.get("/submissions/{submission_id}/result", response_model=GradingResultResponse)
 async def get_grading_result(
     submission_id: int,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     submission, _assignment, course = await _get_submission_context(db, submission_id)
@@ -269,7 +269,7 @@ async def get_grading_result(
 @router.get("/submissions/{submission_id}/annotations", response_model=list[AnnotationResponse])
 async def get_annotations(
     submission_id: int,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     submission, _assignment, course = await _get_submission_context(db, submission_id)
@@ -293,7 +293,7 @@ async def get_annotations(
 @router.post("/submissions/{submission_id}/enqueue-grading")
 async def enqueue_submission_grading(
     submission_id: int,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     submission, _assignment, course = await _get_submission_context(db, submission_id)

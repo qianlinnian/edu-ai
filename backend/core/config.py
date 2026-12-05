@@ -1,5 +1,5 @@
 from functools import lru_cache
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings
 
 
@@ -43,7 +43,12 @@ class Settings(BaseSettings):
 
     # LLM - DeepSeek
     DEEPSEEK_API_KEY: str = ""
-    DEEPSEEK_MODEL: str = "deepseek-chat"
+    DEEPSEEK_MODEL: str = "deepseek-flash"
+
+    DASHSCOPE_BASE_URL: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    ZHIPU_BASE_URL: str = "https://open.bigmodel.cn/api/paas/v4/"
+    DEEPSEEK_BASE_URL: str = "https://api.deepseek.com"
+    LLM_REQUEST_TIMEOUT_SECONDS: float = Field(default=60, gt=0, le=180)
 
     # LLM 默认提供者
     DEFAULT_LLM_PROVIDER: str = "dashscope"  # dashscope | zhipu | deepseek

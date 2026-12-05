@@ -2,7 +2,19 @@ from __future__ import annotations
 
 import json
 import re
+from math import isfinite
 from typing import Any
+
+
+def _reject_json_constant(value: str):
+    raise ValueError("Non-finite numbers are not valid JSON")
+
+
+def _finite_json_float(value: str) -> float:
+    numeric = float(value)
+    if not isfinite(numeric):
+        raise ValueError("JSON number is outside the finite numeric range")
+    return numeric
 
 
 def extract_json_value(raw_text: str) -> Any:
@@ -12,7 +24,7 @@ def extract_json_value(raw_text: str) -> Any:
         text = fenced.group(1).strip()
 
     try:
-        return json.loads(text)
+        return json.loads(text, parse_constant=_reject_json_constant, parse_float=_finite_json_float)
     except json.JSONDecodeError:
         start_candidates = [idx for idx in (text.find("["), text.find("{")) if idx >= 0]
         if not start_candidates:
@@ -21,7 +33,7 @@ def extract_json_value(raw_text: str) -> Any:
         end = max(text.rfind("]"), text.rfind("}"))
         if end <= start:
             raise
-        return json.loads(text[start : end + 1])
+        return json.loads(text[start : end + 1], parse_constant=_reject_json_constant, parse_float=_finite_json_float)
 
 
 def extract_json_object(raw_text: str, *, error_message: str = "Expected a JSON object") -> dict[str, Any]:
@@ -61,6 +73,8 @@ def normalize_bounded_score(value: Any, maximum: float) -> float:
             numeric = float(match.group(0)) if match else 0.0
         else:
             numeric = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        numeric = 0.0
+    if not isfinite(numeric):
         numeric = 0.0
     return round(min(max(numeric, 0.0), float(maximum)), 2)

@@ -1,39 +1,115 @@
-# Agent Builder 工作流说明
+# Agent Builder 与 LangGraph 运行时
 
-## 当前支持的节点语义
-- `input_node`: 工作流入口，表示用户问题进入 Agent。
-- `rag_node`: 课程知识检索节点。发布后会映射为 QA Agent 的 `top_k`、`similarity_threshold` 和 `tools=["rag"]`。
-- `llm_node`: 大模型回答节点。发布后会映射为 Agent 的 `llm_model`。
-- `output_node`: 工作流出口，表示最终回答返回给聊天链路。
+## 从画布到运行
 
-## 仅 UI 原型节点
-- `grading_node`
-- `analytics_node`
-- `exercise_node`
-- `condition_node`
+Agent Builder 的画布会保存为 `nodes` / `edges` JSON。后端校验后，将每个节点编译为 LangGraph `StateGraph` 的一个步骤，将连线编译为固定边或条件边。执行顺序由连线决定，与节点在 JSON 中的排列、画布坐标无关。
 
-这些节点目前可以出现在 Builder 画布中，用于表达未来能力方向，但当前运行时不会执行它们。
-如果工作流包含这些节点，前端会给出提示，后端会拒绝发布。
+LangChain 的 `BaseChatModel` 适配器、Runnable 和 `StrOutputParser` 负责模型调用及流式输出，继续复用现有 DashScope、DeepSeek、智谱凭据配置。文本对话统一使用原生 AsyncOpenAI 兼容接口；客户端与流的生命周期由异步上下文栈管理，取消时单次传递取消并屏蔽清理中的重复取消，避免泄漏连接。模型凭据不进入图状态或发布快照。
 
-## 最小可用工作流结构
-- 必须且只能有 1 个 `input_node`
-- 必须且只能有 1 个 `llm_node`
-- 必须且只能有 1 个 `output_node`
-- `input_node` 必须是起点
-- `output_node` 必须是终点
-- 必须存在 `input -> ... -> llm -> ... -> output` 的可达路径
-- 如果存在 `rag_node`，当前运行时最多支持 1 个，且必须配置当前课程、`topK`、`similarity`
+## 使用方式
 
-## 发布后如何生效
-当前平台还没有通用工作流执行引擎。
+1. 进入 Agent Builder，选择课程和模板。
+2. 配置节点并连接输入、处理步骤和输出。普通节点只连接一个后继；需要分支时添加条件节点。
+3. 点击“预览”，输入测试问题，再点击“试运行当前画布”。
+4. 查看实际执行路径和逐节点结果；本次经过的节点会显示绿色边框。试运行会调用模型，但不保存草稿、不发布流程、不写入聊天或正式成绩。
+5. 保存用于持久化草稿；发布用于生成独立运行快照。发布后，普通聊天和流式聊天均运行该快照。
 
-发布动作会把一个通过校验的 QA 工作流映射成 `AgentInstance` 的运行时配置：
-- `config.workflow_mode = "mapped_qa_pipeline"`
-- `config.top_k`
-- `config.similarity_threshold`
-- `config.workflow_summary`
-- `config.workflow_mapping`
-- `tools`
-- `llm_model`
+本地数据库使用 `docker compose up postgres -d` 启动。运行 API 时仍需按照主 README 配置模型服务。
 
-也就是说，发布后的实际生效方式是“把 DAG 映射为 QA Agent 配置”，而不是逐节点执行任意流程。
+## 节点及数据流
+
+| 节点 | 实际行为 | 主要配置 |
+| --- | --- | --- |
+| `input_node` | 将本次用户输入设为当前文本 | 名称 |
+| `rag_node` | 使用当前文本检索当前课程，将资料存入检索上下文；保留当前文本 | `course`、`topK`（1–50）、`similarity`（0–1） |
+| `llm_node` | 使用系统提示、最近对话、当前文本和已检索资料生成回答；回答成为下游文本 | `model`、`systemPrompt`、`temperature`、`maxTokens` |
+| `condition_node` | 根据声明式条件选择一个出口，不修改当前文本 | `condition=has_context` 或 `contains`；后者需要 `value` 关键词 |
+| `grading_node` | 将当前文本作为待批改内容，返回评分、评语等 JSON；JSON 成为下游文本 | 作业要求 `description`、`maxScore`、`rubricText`、`referenceAnswer`、模型配置 |
+| `analytics_node` | 查询当前课程学情，将 JSON 结果传给下游 | 学生只能读取自己的数据；教师/管理员读取课程汇总，身份由服务端授权上下文提供 |
+| `exercise_node` | 根据配置主题或当前文本生成练习，JSON 数组成为下游文本 | `topic`、`difficulty`（1–5）、`count`（1–10）、模型配置 |
+| `output_node` | 将当前文本作为最终回复 | 名称 |
+
+模型节点可使用不同模型串联；下游模型读取上游回答。批改和练习节点是工作流内的文本处理步骤，不会自动创建作业提交、写入正式成绩或持久化题目到题库。正式教学业务仍通过原有作业和练习接口完成。
+
+RAG 相似度使用 `1 - cosine_distance`，在数据库查询中按最低阈值过滤，再返回最多 Top-K 条。没有 RAG 节点时，不会调用检索。RAG 放在模型节点之后，不会影响已经生成的回答。
+
+## 条件分支示例
+
+```text
+输入 → 知识检索 → 是否检索到资料？
+                     ├─ 是 → 依据资料回答 ──┐
+                     └─ 否 → 通用课程回答 ──┴→ 输出
+```
+
+条件节点底部左侧出口为“是”（`sourceHandle: "true"`），右侧为“否”（`sourceHandle: "false"`）。两条连线必须分别保留这两个 handle。每次只执行被选中的分支；未被选中的模型不会调用。关键词判断不区分大小写，读取上游当前文本，不执行任意表达式或代码。
+
+## 保存、发布与旧流程
+
+- 草稿可以暂时存在未连线的节点，但必须具有合法配置、一个输入和一个输出。
+- 发布及试运行要求：所有节点均从输入可达、可以到达输出，且图中无环。条件节点恰好有两个指定出口，其余非输出节点恰好有一个后继。
+- 支持最多 64 个节点、128 条连线。当前支持顺序执行与互斥条件分支，不支持并行分发/汇聚、循环、任意代码节点或中断恢复。
+- 发布将图和默认系统提示、模型参数复制到 `AgentInstance.config`，设置 `workflow_mode = "langgraph"`。后续保存草稿不会覆盖发布快照，课程能力开关也从快照读取。
+- 更换 Agent 所属课程会清除已发布快照并停用 Agent，需要针对新课程重新校验和发布。
+- 旧的 `mapped_qa_pipeline` 配置仍使用兼容问答入口。需要在 Builder 中重新发布后才切换到 LangGraph。过去孤立摆放的批改、学情、练习节点必须连接成执行流程，或删除；不再作为装饰性的能力开关发布。
+- 新 Agent 与工作流在发布前均为非活跃草稿；更新接口不能绕过发布激活。历史 `mapped_qa_pipeline` 的首次草稿编辑会冻结原有正式模型、检索参数和能力开关。
+- 保存与发布都先锁定 Agent 行并刷新状态，防止并发保存覆盖新发布快照。无需新增数据库表或迁移数据库结构。
+
+## 接口与流式输出
+
+`POST /api/v1/agents/workflows/preview` 接收：
+
+```json
+{
+  "course_id": 9,
+  "message": "请解释递归",
+  "workflow_dag": { "nodes": [], "edges": [] }
+}
+```
+
+上面空图仅展示请求结构，实际请求必须提供通过校验的画布。接口只允许管理该课程的教师或管理员调用，返回 `response`、`trace`、`node_outputs`。试运行总时限 90 秒，超时返回 504；节点执行失败返回 502。已提交给模型供应商的请求可能仍按供应商自身的超时设置结束。
+
+学生客户端通过 `/agents/capability?course_id=...` 获取已发布能力摘要，不读取完整画布、参考答案或提示词。完整工作流读写只允许课程管理者。
+
+正式聊天沿用 `/chat/send` 和 `/chat/send-stream`。流式接口增加 `node_start`、`node_end`、`node_error` 事件，并保持 `chunk`、`done`、`error` 事件兼容。只有最终回答的文本进入聊天回复；中间模型输出保留在节点结果中，不混入最终 token 流。
+
+普通数据库请求使用 FastAPI 的函数生命周期依赖，在成功响应之前完成提交。流式请求显式采用请求生命周期，并在断连时先关闭模型/执行图，再释放数据库会话。对外流式错误仅返回固定错误码和可操作提示，不包含供应商内部诊断。
+
+会话历史继续保存在现有聊天表中。本次重构没有引入 LangGraph checkpointer 或跨请求的图执行状态恢复。
+
+## 代码入口与验证
+
+- `backend/agent_core/workflow.py`：纯工作流规则与发布快照构建。
+- `backend/agent_core/graph_runtime.py`：StateGraph 编译、节点处理与事件流。
+- `backend/agent_core/langchain_model.py`：LangChain 模型适配器。
+- `backend/agent_core/factory.py`：统一运行配置及引擎选择。
+- `frontend/src/pages/AgentBuilder/workflow.ts`：画布数据、默认配置和前端校验。
+
+```powershell
+conda run -n edu python -m pytest backend/tests/test_graph_runtime.py backend/tests/test_agent_platform_contracts.py backend/tests/test_chat_route_contracts.py backend/tests/test_chat_streaming_support.py -q
+cd frontend
+npm test
+npm run lint
+npm run build
+```
+
+执行图测试使用替代模型服务，实际运行 LangChain 和 LangGraph；模型适配器另以真实 AsyncOpenAI + HTTPX MockTransport 覆盖请求参数、流帧和 ASGI 风格取消。覆盖连线顺序、分支、RAG 参数、结构化节点、并发隔离、发布快照、试运行权限和聊天接口。测试通过不代表已经验证外部模型服务的账号、网络或回答质量。
+
+实现参考：[LangGraph Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api)、[LangGraph Streaming](https://docs.langchain.com/oss/python/langgraph/streaming)、[LangChain BaseChatModel](https://reference.langchain.com/python/langchain-core/language_models/chat_models/BaseChatModel)。
+
+## 模型网关与依赖
+
+FastAPI、LangChain 和 OpenAI SDK 的版本约束与本次验证环境对齐；安装依赖还需以 `pip install --dry-run --ignore-installed -r backend/requirements.txt` 检查干净解析，不能仅用当前环境的 `pip check` 代替。
+
+文本对话可通过 `DASHSCOPE_BASE_URL`、`ZHIPU_BASE_URL`、`DEEPSEEK_BASE_URL` 配置对应官方兼容网关；默认使用现有北京通义、智谱和 DeepSeek 地址。`LLM_REQUEST_TIMEOUT_SECONDS` 默认 60 秒，不做隐式自动重试。Embedding 保留原有模型与向量维度，不因本次对话接入重构而切换索引模型；地域、模型账号及网络连通仍需真实配置验证。
+
+DeepSeek 新配置使用 `deepseek-flash`；旧快照中的 `deepseek-chat` / `deepseek-reasoner` 在出站时分别映射到 Flash 的普通/思考模式，不改写已存快照。依据：[当前模型接口](https://api-docs.deepseek.com/)、[旧模型退役公告](https://api-docs.deepseek.com/zh-cn/news/news260424/)。三家兼容协议参考：[通义](https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope)、[智谱](https://docs.bigmodel.cn/cn/guide/develop/openai/introduction)。
+
+PostgreSQL 的发布/保存交错另有集成回归，默认不随离线单元测试运行。开启本地数据库后可显式执行：
+
+```powershell
+$env:EDUAI_TEST_POSTGRES = '1'
+$env:PYTHONPATH = (Join-Path (Get-Location) 'backend')
+conda run -n edu python -m pytest backend/integration/test_publication_concurrency.py -q
+```
+
+该用例在随机命名的 `codex_test_<uuid>` schema 中创建测试表，结束时只清理该 schema，不读写已有课程数据；覆盖“保存请求先加载 V1，V2 发布后再保存”不会回滚快照。

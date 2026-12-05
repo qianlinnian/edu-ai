@@ -122,7 +122,7 @@ def _raise_course_conflict(exc: IntegrityError) -> None:
 
 
 @router.post("", response_model=CourseResponse)
-async def create_course(data: CourseCreate, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def create_course(data: CourseCreate, db: AsyncSession = Depends(get_db, scope="function"), user: User = Depends(get_current_user)):
     if user.role not in {UserRole.TEACHER, UserRole.ADMIN}:
         raise HTTPException(status_code=403, detail="Teacher or admin access required")
     course = Course(**data.model_dump(), teacher_id=user.id)
@@ -138,7 +138,7 @@ async def create_course(data: CourseCreate, db: AsyncSession = Depends(get_db), 
 
 
 @router.get("", response_model=list[CourseResponse])
-async def list_courses(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def list_courses(db: AsyncSession = Depends(get_db, scope="function"), user: User = Depends(get_current_user)):
     query = select(Course).where(Course.is_active.is_(True))
     if user.role == UserRole.TEACHER:
         query = query.where(Course.teacher_id == user.id)
@@ -149,7 +149,7 @@ async def list_courses(db: AsyncSession = Depends(get_db), user: User = Depends(
 
 
 @router.get("/browse", response_model=list[CourseBrowseResponse])
-async def browse_courses(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def browse_courses(db: AsyncSession = Depends(get_db, scope="function"), user: User = Depends(get_current_user)):
     if user.role != UserRole.STUDENT:
         raise HTTPException(status_code=403, detail="Only students can browse course enrollment options")
 
@@ -180,7 +180,7 @@ async def browse_courses(db: AsyncSession = Depends(get_db), user: User = Depend
 @router.get("/{course_id}", response_model=CourseResponse)
 async def get_course(
     course_id: int,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     course = await get_course_or_404(db, course_id)
@@ -189,7 +189,7 @@ async def get_course(
 
 
 @router.post("/{course_id}/enroll")
-async def enroll_course(course_id: int, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def enroll_course(course_id: int, db: AsyncSession = Depends(get_db, scope="function"), user: User = Depends(get_current_user)):
     if user.role != UserRole.STUDENT:
         raise HTTPException(status_code=403, detail="Only students can enroll in courses")
     await get_course_or_404(db, course_id)
@@ -206,7 +206,7 @@ async def enroll_course(course_id: int, db: AsyncSession = Depends(get_db), user
 
 
 @router.delete("/{course_id}/enroll")
-async def unenroll_course(course_id: int, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def unenroll_course(course_id: int, db: AsyncSession = Depends(get_db, scope="function"), user: User = Depends(get_current_user)):
     if user.role != UserRole.STUDENT:
         raise HTTPException(status_code=403, detail="Only students can unenroll from courses")
     await get_course_or_404(db, course_id)
@@ -226,7 +226,7 @@ async def unenroll_course(course_id: int, db: AsyncSession = Depends(get_db), us
 @router.get("/{course_id}/students", response_model=list[CourseStudentResponse])
 async def list_course_students(
     course_id: int,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     course = await get_course_or_404(db, course_id)
@@ -255,7 +255,7 @@ async def list_course_students(
 async def update_course(
     course_id: int,
     data: CourseCreate,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     course = await get_course_or_404(db, course_id)
@@ -277,7 +277,7 @@ async def update_course(
 @router.delete("/{course_id}")
 async def delete_course(
     course_id: int,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     course = await get_course_or_404(db, course_id)
@@ -366,7 +366,7 @@ async def delete_course(
 async def create_knowledge_unit(
     course_id: int,
     data: KnowledgeUnitCreate,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     course = await get_course_or_404(db, course_id)
@@ -383,7 +383,7 @@ async def create_knowledge_unit(
 @router.get("/{course_id}/knowledge-units", response_model=list[KnowledgeUnitResponse])
 async def list_knowledge_units(
     course_id: int,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     course = await get_course_or_404(db, course_id)
@@ -397,7 +397,7 @@ async def list_knowledge_units(
 @router.post("/{course_id}/knowledge-units/generate", response_model=KnowledgeGenerateResponse)
 async def generate_knowledge_units(
     course_id: int,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     course = await get_course_or_404(db, course_id)
@@ -448,7 +448,7 @@ async def generate_knowledge_units(
 
 
 @router.get("/{course_id}/resources", response_model=list[CourseResourceResponse])
-async def list_resources(course_id: int, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+async def list_resources(course_id: int, db: AsyncSession = Depends(get_db, scope="function"), user: User = Depends(get_current_user)):
     course = await get_course_or_404(db, course_id)
     await ensure_course_access(db, course=course, user=user)
 
@@ -462,7 +462,7 @@ async def list_resources(course_id: int, db: AsyncSession = Depends(get_db), use
 async def download_resource(
     course_id: int,
     resource_id: int,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     course = await get_course_or_404(db, course_id)
@@ -502,7 +502,7 @@ async def download_resource(
 async def upload_resource(
     course_id: int,
     file: UploadFile = File(...),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     course = await get_course_or_404(db, course_id)
@@ -557,7 +557,7 @@ async def upload_resource(
 async def delete_resource(
     course_id: int,
     resource_id: int,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     course = await get_course_or_404(db, course_id)

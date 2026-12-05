@@ -35,7 +35,7 @@ class TokenResponse(BaseModel):
 
 
 @router.post("/register", response_model=UserResponse)
-async def register(data: UserRegister, db: AsyncSession = Depends(get_db)):
+async def register(data: UserRegister, db: AsyncSession = Depends(get_db, scope="function")):
     # 检查用户名/邮箱是否已存在
     result = await db.execute(select(User).where((User.username == data.username) | (User.email == data.email)))
     if result.scalar_one_or_none():
@@ -56,7 +56,7 @@ async def register(data: UserRegister, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/login", response_model=TokenResponse)
-async def login(form_data: OAuth2PasswordRequestForm = Depends(), db: AsyncSession = Depends(get_db)):
+async def login(form_data: OAuth2PasswordRequestForm = Depends(), db: AsyncSession = Depends(get_db, scope="function")):
     result = await db.execute(select(User).where(User.username == form_data.username))
     user = result.scalar_one_or_none()
     if not user or not verify_password(form_data.password, user.hashed_password):

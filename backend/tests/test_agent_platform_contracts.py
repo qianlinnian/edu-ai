@@ -156,14 +156,13 @@ def test_validate_workflow_dag_reports_missing_required_nodes():
     result = validate_workflow_dag({"nodes": [], "edges": []}, course_id=9)
 
     assert "Workflow requires input_node" in result["errors"]
-    assert "Workflow requires llm_node" in result["errors"]
     assert "Workflow requires output_node" in result["errors"]
 
 
 def test_build_agent_runtime_config_from_workflow_maps_supported_nodes():
     runtime = build_agent_runtime_config_from_workflow(valid_workflow_dag(course_id=9), course_id=9)
 
-    assert runtime["workflow_mode"] == "mapped_qa_pipeline"
+    assert runtime["workflow_mode"] == "langgraph"
     assert runtime["llm_provider"] == "dashscope"
     assert runtime["llm_model"] == "qwen-max"
     assert runtime["tools"] == ["rag"]
@@ -340,7 +339,7 @@ async def test_publish_workflow_marks_agent_active_and_applies_runtime_mapping(m
     assert len(db.execute_calls) == 1
     assert workflow.is_active is True
     assert agent.is_active is True
-    assert agent.config["workflow_mode"] == "mapped_qa_pipeline"
+    assert agent.config["workflow_mode"] == "langgraph"
     assert agent.llm_provider == "dashscope"
     assert agent.config["workflow_mapping"]["llm_node_id"] == "n3"
     assert agent.llm_model == "qwen-max"
@@ -349,7 +348,7 @@ async def test_publish_workflow_marks_agent_active_and_applies_runtime_mapping(m
 
 
 @pytest.mark.asyncio
-async def test_publish_workflow_allows_ui_only_nodes_as_capability_switches(monkeypatch):
+async def test_publish_workflow_rejects_disconnected_prototype_nodes(monkeypatch):
     agent = make_agent()
     workflow = make_workflow(
         agent_id=agent.id,
@@ -362,12 +361,12 @@ async def test_publish_workflow_allows_ui_only_nodes_as_capability_switches(monk
     monkeypatch.setattr(agents, "_get_agent_or_404", AsyncMock(return_value=agent))
     monkeypatch.setattr(agents, "get_course_or_404", AsyncMock(return_value=course))
 
-    result = await agents.publish_workflow(workflow_id=workflow.id, db=db, user=make_teacher())
+    with pytest.raises(HTTPException) as exc:
+        await agents.publish_workflow(workflow_id=workflow.id, db=db, user=make_teacher())
 
-    assert workflow.is_active is True
-    assert agent.is_active is True
-    assert agent.config["workflow_mode"] == "mapped_qa_pipeline"
-    assert result.is_active is True
+    assert exc.value.status_code == 400
+    assert workflow.is_active is False
+    assert db.committed is False
 
 
 def test_platform_connection_requires_platform_specific_config():

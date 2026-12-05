@@ -21,17 +21,22 @@ async def retrieve_chunks(
     course_id: int,
     query: str,
     top_k: int = 5,
+    similarity_threshold: float | None = None,
 ) -> list[ResourceChunk]:
     """Retrieve the most relevant chunks for a query within one course."""
     query_embedding = await embed_query(query)
 
-    result = await db.execute(
+    distance = ResourceChunk.embedding.cosine_distance(query_embedding)
+    statement = (
         select(ResourceChunk)
         .where(ResourceChunk.course_id == course_id)
         .where(ResourceChunk.embedding.is_not(None))
-        .order_by(ResourceChunk.embedding.cosine_distance(query_embedding))
+        .order_by(distance)
         .limit(top_k)
     )
+    if similarity_threshold is not None:
+        statement = statement.where(distance <= 1 - similarity_threshold)
+    result = await db.execute(statement)
     return result.scalars().all()
 
 
@@ -51,7 +56,9 @@ async def get_context(
     course_id: int,
     query: str,
     top_k: int = 5,
+    similarity_threshold: float | None = None,
 ) -> str:
     """Public entry point for building QA context."""
-    chunks = await retrieve_chunks(db, course_id, query, top_k=top_k)
+    kwargs = {} if similarity_threshold is None else {"similarity_threshold": similarity_threshold}
+    chunks = await retrieve_chunks(db, course_id, query, top_k=top_k, **kwargs)
     return build_context(chunks)

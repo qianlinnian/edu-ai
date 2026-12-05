@@ -1,173 +1,170 @@
-"""LLM Provider 抽象层 - 支持多模型切换"""
+"""Async provider contract backed by official OpenAI-compatible HTTP APIs."""
+
 from abc import ABC, abstractmethod
+import asyncio
+from contextlib import AsyncExitStack, asynccontextmanager
+
+from anyio import CancelScope
+import httpx
+from openai import AsyncOpenAI
+
 from core.config import get_settings
 
 settings = get_settings()
 
 
+async def _cancellable_io(awaitable):
+    """Translate ASGI level cancellation into one cancellation owned by the SDK.
+
+    OpenAI/httpx cleanup contains awaits. Repeated AnyIO cancellation would
+    interrupt that cleanup after a response has already marked itself closed.
+    """
+    task = asyncio.ensure_future(awaitable)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        task.cancel()
+        with CancelScope(shield=True):
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        raise
+
+
 class BaseLLMProvider(ABC):
-    """LLM提供者基类"""
-
     @abstractmethod
-    async def chat(self, messages: list[dict], **kwargs) -> str:
-        """对话补全"""
-        ...
+    async def chat(self, messages: list[dict], **kwargs) -> str: ...
 
     @abstractmethod
     async def chat_stream(self, messages: list[dict], **kwargs):
-        """流式对话补全"""
-        ...
+        yield ""
 
     @abstractmethod
-    async def embedding(self, texts: list[str]) -> list[list[float]]:
-        """文本向量化"""
-        ...
+    async def embedding(self, texts: list[str]) -> list[list[float]]: ...
 
 
-class DashScopeProvider(BaseLLMProvider):
-    """通义千问 Provider"""
+class AsyncCompatibleProvider(BaseLLMProvider):
+    """Own each async client/stream within its calling API or Celery event loop."""
 
-    def __init__(self, model: str = None, api_key: str = None):
-        self.model = model or settings.QWEN_MODEL
-        self.api_key = api_key or settings.DASHSCOPE_API_KEY
+    BASE_URL: str
+    KEY_SETTING: str
+    MODEL_SETTING: str
+    URL_SETTING: str
+
+    def __init__(self, model: str | None = None, api_key: str | None = None):
+        self.model = model or getattr(settings, self.MODEL_SETTING)
+        self.api_key = api_key or getattr(settings, self.KEY_SETTING)
+        self.base_url = getattr(settings, self.URL_SETTING) or self.BASE_URL
         if not self.api_key:
-            raise ValueError("DashScope API Key未配置，请设置DASHSCOPE_API_KEY环境变量或在配置文件中指定")
+            raise ValueError(f"Configure {self.KEY_SETTING} before calling the model service")
+
+    def _get_client(self) -> AsyncOpenAI:
+        seconds = settings.LLM_REQUEST_TIMEOUT_SECONDS
+        return AsyncOpenAI(
+            api_key=self.api_key,
+            base_url=self.base_url,
+            timeout=httpx.Timeout(seconds, connect=min(seconds, 10)),
+            max_retries=0,
+        )
+
+    def _request_parameters(self, kwargs: dict) -> dict:
+        return {"model": self.model, **kwargs}
+
+    @asynccontextmanager
+    async def _client_scope(self):
+        stack = AsyncExitStack()
+        try:
+            client = await stack.enter_async_context(self._get_client())
+            yield client, stack
+        finally:
+            # ASGI disconnects use level cancellation: shield cleanup awaits too.
+            with CancelScope(shield=True):
+                await stack.aclose()
 
     async def chat(self, messages: list[dict], **kwargs) -> str:
-        import dashscope
-        dashscope.api_key = self.api_key
-        response = dashscope.Generation.call(
-            model=self.model,
-            messages=messages,
-            result_format="message",
-            **kwargs,
-        )
-        if response.status_code == 200:
-            return response.output.choices[0].message.content
-        raise Exception(f"DashScope API error: function(chat), status_code: {response.status_code} - {response.message}")
+        async with self._client_scope() as (client, _):
+            response = await _cancellable_io(
+                client.chat.completions.create(messages=messages, **self._request_parameters(kwargs))
+            )
+        content = response.choices[0].message.content if response.choices else None
+        if not isinstance(content, str) or not content.strip():
+            raise RuntimeError("Model service returned no answer text")
+        return content
 
     async def chat_stream(self, messages: list[dict], **kwargs):
-        import dashscope
-        dashscope.api_key = self.api_key
-        responses = dashscope.Generation.call(
-            model=self.model,
-            messages=messages,
-            result_format="message",
-            stream=True,
-            incremental_output=True,
-            **kwargs,
-        )
-        for response in responses:
-            if response.status_code == 200:
-                choice = response.output.choices[0] if response.output and response.output.choices else None
-                message = getattr(choice, "message", None)
-                content = getattr(message, "content", None)
+        async with self._client_scope() as (client, stack):
+            stream = await _cancellable_io(
+                client.chat.completions.create(
+                    messages=messages,
+                    stream=True,
+                    **self._request_parameters(kwargs),
+                )
+            )
+            await stack.enter_async_context(stream)
+            iterator = stream.__aiter__()
+            has_answer = False
+            while True:
+                try:
+                    chunk = await _cancellable_io(anext(iterator))
+                except StopAsyncIteration:
+                    break
+                content = chunk.choices[0].delta.content if chunk.choices else None
                 if isinstance(content, str) and content:
+                    has_answer = has_answer or bool(content.strip())
                     yield content
-                elif isinstance(content, list):
-                    text_parts = [
-                        item.get("text", "").strip()
-                        for item in content
-                        if isinstance(item, dict) and item.get("text")
-                    ]
-                    merged = "".join(text_parts)
-                    if merged:
-                        yield merged
-                else:
-                    # DashScope streaming may emit keep-alive / reasoning / empty frames before text deltas.
-                    continue
-            else:
-                raise Exception(f"DashScope API error: function(chat_stream), status_code: {response.status_code} - {response.message}")
+            if not has_answer:
+                raise RuntimeError("Model service returned no answer text")
+
+    async def _embed(self, model: str, inputs: list[str] | str) -> list[list[float]]:
+        async with self._client_scope() as (client, _):
+            response = await _cancellable_io(client.embeddings.create(model=model, input=inputs))
+        return [item.embedding for item in sorted(response.data, key=lambda item: item.index)]
 
     async def embedding(self, texts: list[str]) -> list[list[float]]:
-        import dashscope
-        dashscope.api_key = self.api_key
-        response = dashscope.TextEmbedding.call(
-            model=settings.QWEN_EMBEDDING_MODEL,
-            input=texts,
-        )
-        if response.status_code == 200:
-            return [item["embedding"] for item in response.output["embeddings"]]
-        raise Exception(f"DashScope Embedding error: function(embedding), status_code: {response.status_code} - {response.message}")
+        raise NotImplementedError("This provider does not offer an embedding model")
 
 
-class ZhipuProvider(BaseLLMProvider):
-    """智谱GLM Provider"""
-
-    def __init__(self, model: str = None, api_key: str = None):
-        self.model = model or settings.ZHIPU_MODEL
-        self.api_key = api_key or settings.ZHIPU_API_KEY
-        if not self.api_key:
-            raise ValueError("智谱API Key未配置，请设置ZHIPU_API_KEY环境变量或在配置文件中指定")
-
-    async def chat(self, messages: list[dict], **kwargs) -> str:
-        from zhipuai import ZhipuAI
-        client = ZhipuAI(api_key=self.api_key)
-        response = client.chat.completions.create(model=self.model, messages=messages, **kwargs)
-        if response.choices and response.choices[0].message:
-            return response.choices[0].message.content
-        raise Exception("Zhipu API error: function(chat) returned empty choices")
-
-    async def chat_stream(self, messages: list[dict], **kwargs):
-        from zhipuai import ZhipuAI
-        client = ZhipuAI(api_key=self.api_key)
-        response = client.chat.completions.create(model=self.model, messages=messages, stream=True, **kwargs)
-        for chunk in response:
-            content = chunk.choices[0].delta.content
-            if content:
-                yield content
+class DashScopeProvider(AsyncCompatibleProvider):
+    BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    KEY_SETTING, MODEL_SETTING, URL_SETTING = "DASHSCOPE_API_KEY", "QWEN_MODEL", "DASHSCOPE_BASE_URL"
 
     async def embedding(self, texts: list[str]) -> list[list[float]]:
-        from zhipuai import ZhipuAI
-        client = ZhipuAI(api_key=self.api_key)
-        results = []
+        return await self._embed(settings.QWEN_EMBEDDING_MODEL, texts) if texts else []
+
+
+class ZhipuProvider(AsyncCompatibleProvider):
+    BASE_URL = "https://open.bigmodel.cn/api/paas/v4/"
+    KEY_SETTING, MODEL_SETTING, URL_SETTING = "ZHIPU_API_KEY", "ZHIPU_MODEL", "ZHIPU_BASE_URL"
+
+    async def embedding(self, texts: list[str]) -> list[list[float]]:
+        vectors = []
         for text in texts:
-            response = client.embeddings.create(model="embedding-3", input=text)
-            results.append(response.data[0].embedding)
-        return results
+            result = await self._embed("embedding-3", text)
+            if not result:
+                raise RuntimeError("Embedding service returned no vectors")
+            vectors.append(result[0])
+        return vectors
 
 
-class DeepSeekProvider(BaseLLMProvider):
-    """DeepSeek Provider（OpenAI兼容接口）"""
-
+class DeepSeekProvider(AsyncCompatibleProvider):
     BASE_URL = "https://api.deepseek.com"
+    KEY_SETTING, MODEL_SETTING, URL_SETTING = "DEEPSEEK_API_KEY", "DEEPSEEK_MODEL", "DEEPSEEK_BASE_URL"
 
-    def __init__(self, model: str = None, api_key: str = None):
-        self.model = model or settings.DEEPSEEK_MODEL
-        self.api_key = api_key or settings.DEEPSEEK_API_KEY
-        if not self.api_key:
-            raise ValueError("DeepSeek API Key未配置，请设置DEEPSEEK_API_KEY环境变量或在配置文件中指定")
-
-    def _get_client(self):
-        from openai import OpenAI
-        return OpenAI(api_key=self.api_key, base_url=self.BASE_URL)
-
-    async def chat(self, messages: list[dict], **kwargs) -> str:
-        client = self._get_client()
-        response = client.chat.completions.create(model=self.model, messages=messages, **kwargs)
-        return response.choices[0].message.content
-
-    async def chat_stream(self, messages: list[dict], **kwargs):
-        client = self._get_client()
-        response = client.chat.completions.create(model=self.model, messages=messages, stream=True, **kwargs)
-        for chunk in response:
-            if chunk.choices[0].delta.content:
-                yield chunk.choices[0].delta.content
+    def _request_parameters(self, kwargs: dict) -> dict:
+        # Keep historical snapshots readable after the provider retired these names.
+        model = "deepseek-flash" if self.model in {"deepseek-chat", "deepseek-reasoner"} else self.model
+        extra = dict(kwargs.get("extra_body") or {})
+        extra.setdefault("thinking", {"type": "enabled" if self.model == "deepseek-reasoner" else "disabled"})
+        return {**kwargs, "model": model, "extra_body": extra}
 
     async def embedding(self, texts: list[str]) -> list[list[float]]:
-        # DeepSeek暂无Embedding API，回退到DashScope
-        fallback = DashScopeProvider()
-        return await fallback.embedding(texts)
+        return await DashScopeProvider().embedding(texts)
 
 
-def get_llm_provider(provider: str = None, model: str = None) -> BaseLLMProvider:
-    """获取LLM Provider实例"""
-    provider = provider or settings.DEFAULT_LLM_PROVIDER
-    if provider == "dashscope":
-        return DashScopeProvider(model=model)
-    elif provider == "zhipu":
-        return ZhipuProvider(model=model)
-    elif provider == "deepseek":
-        return DeepSeekProvider(model=model)
-    else:
-        raise ValueError(f"不支持的LLM Provider: {provider}")
+def get_llm_provider(provider: str | None = None, model: str | None = None) -> BaseLLMProvider:
+    name = provider or settings.DEFAULT_LLM_PROVIDER
+    providers = {"dashscope": DashScopeProvider, "zhipu": ZhipuProvider, "deepseek": DeepSeekProvider}
+    if name not in providers:
+        raise ValueError(f"Unsupported LLM provider: {name}")
+    return providers[name](model=model)

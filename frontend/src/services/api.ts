@@ -309,6 +309,8 @@ export const exerciseAPI = {
 }
 
 export const agentAPI = {
+  previewWorkflow: (data: { course_id: number; message: string; workflow_dag: unknown }) =>
+    api.post('/agents/workflows/preview', data, { timeout: 95000 }),
   listTemplates: () => api.get('/agents/templates'),
   listInstances: (courseId?: number, authToken?: string) =>
     api.get('/agents/instances', buildAuthConfig(authToken, { params: { course_id: courseId } })),
@@ -398,43 +400,18 @@ function emptyCourseAgentCapability(courseId: number): CourseAgentCapability {
 }
 
 export async function getCourseAgentCapability(courseId: number, authToken?: string): Promise<CourseAgentCapability> {
-  const { data: agents } = await agentAPI.listInstances(courseId, authToken)
-  const activeAgent = agents.find((item: any) => item.is_active) ?? null
-
-  if (!activeAgent) {
-    return emptyCourseAgentCapability(courseId)
-  }
-
-  const { data: workflows } = await agentAPI.listWorkflows(activeAgent.id)
-  const activeWorkflow = workflows.find((item: any) => item.is_active) ?? null
-  if (!activeWorkflow) {
-    return emptyCourseAgentCapability(courseId)
-  }
-  const enabledNodeTypes = Array.from(
-    new Set(
-      ((activeWorkflow?.workflow_dag?.nodes || []) as any[])
-        .map((node) => String(node?.data?.nodeType || '').trim())
-        .filter(Boolean)
-    )
-  ) as AgentCapabilityNodeType[]
-
-  const hasNode = (nodeType: AgentCapabilityNodeType) => enabledNodeTypes.includes(nodeType)
-  const canChat =
-    hasNode('input_node') &&
-    hasNode('llm_node') &&
-    hasNode('output_node')
-
+  const { data } = await api.get('/agents/capability', buildAuthConfig(authToken, { params: { course_id: courseId } }))
   return {
-    courseId,
-    agentId: activeAgent.id,
-    workflowId: activeWorkflow?.id ?? null,
-    agentName: activeAgent.name ?? null,
-    enabledNodeTypes,
-    canChat,
-    hasRag: hasNode('rag_node'),
-    hasGrading: hasNode('grading_node'),
-    hasAnalytics: hasNode('analytics_node'),
-    hasExercise: hasNode('exercise_node'),
+    courseId: data.course_id,
+    agentId: data.agent_id,
+    workflowId: data.workflow_id,
+    agentName: data.agent_name,
+    enabledNodeTypes: data.enabled_node_types,
+    canChat: data.can_chat,
+    hasRag: data.has_rag,
+    hasGrading: data.has_grading,
+    hasAnalytics: data.has_analytics,
+    hasExercise: data.has_exercise,
   }
 }
 

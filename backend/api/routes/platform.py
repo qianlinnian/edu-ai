@@ -124,7 +124,7 @@ def _build_simulated_widget_launch(
 @router.post("/connections", response_model=PlatformConnectionResponse)
 async def create_connection(
     data: PlatformConnectionCreate,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     _ensure_platform_manager(user)
@@ -146,7 +146,7 @@ async def create_connection(
 
 @router.get("/connections", response_model=list[PlatformConnectionResponse])
 async def list_connections(
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     _ensure_platform_manager(user)

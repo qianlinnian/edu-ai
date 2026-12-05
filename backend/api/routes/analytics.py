@@ -23,7 +23,7 @@ async def _ensure_analytics_capability(db: AsyncSession, *, course_id: int) -> N
 async def get_student_mastery(
     student_id: int,
     course_id: int,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     course = await get_course_or_404(db, course_id)
@@ -37,7 +37,7 @@ async def get_weak_points(
     student_id: int,
     course_id: int,
     threshold: float = 0.4,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     course = await get_course_or_404(db, course_id)
@@ -49,7 +49,7 @@ async def get_weak_points(
 @router.get("/course/{course_id}/class-report")
 async def get_class_report(
     course_id: int,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     course = await get_course_or_404(db, course_id)
@@ -62,7 +62,7 @@ async def get_class_report(
 async def refresh_alerts(
     course_id: int,
     student_id: int | None = None,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     course = await get_course_or_404(db, course_id)
@@ -76,7 +76,7 @@ async def refresh_alerts(
 async def get_alerts(
     course_id: int | None = None,
     student_id: int | None = None,
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
     if user.role == UserRole.STUDENT:
