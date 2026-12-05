@@ -47,5 +47,3 @@ def scoped_db():
             kb=kb,
         )
     engine.dispose()
-
-

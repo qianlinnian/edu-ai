@@ -62,5 +62,3 @@ def seed_submission(s, *, knowledge_points=None):
     s.db.add(submission)
     s.db.commit()
     return submission
-
-
