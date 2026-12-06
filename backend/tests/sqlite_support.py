@@ -30,6 +30,9 @@ class AsyncSessionAdapter:
     def get_bind(self):
         return self.session.get_bind()
 
+    async def delete(self, value):
+        self.session.delete(value)
+
     async def execute(self, statement):
         return self.session.execute(statement)
 

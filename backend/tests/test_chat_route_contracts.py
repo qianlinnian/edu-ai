@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from api.routes import chat
 from models.agent import AgentInstance
 from models.chat import ChatMessage, ChatSession
+from models.course import Course
 
 
 class FakeResult:
@@ -42,6 +43,15 @@ class FakeDB:
     async def execute(self, statement):
         if self.results:
             return self.results.pop(0)
+        # Route-level doubles retain records for reply-save existence checks;
+        # actual FK/locking races are exercised by PostgreSQL integration tests.
+        sessions = [item for item in self.added if isinstance(item, ChatSession)]
+        if sessions and getattr(statement, "column_descriptions", None):
+            entity = statement.column_descriptions[0].get("entity")
+            if entity is Course:
+                return FakeResult(scalar=sessions[0].course_id)
+            if entity is ChatSession:
+                return FakeResult(scalar=sessions[0])
         return FakeResult()
 
     async def flush(self):

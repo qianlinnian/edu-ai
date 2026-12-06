@@ -334,7 +334,8 @@ async def delete_course(
                          .order_by(AgentInstance.id).with_for_update())
     ).scalars().all()
     session_ids = (
-        await db.execute(select(ChatSession.id).where(ChatSession.course_id == course_id))
+        await db.execute(select(ChatSession.id).where(ChatSession.course_id == course_id)
+                         .order_by(ChatSession.id).with_for_update())
     ).scalars().all()
     if session_ids:
         await db.execute(delete(ChatMessage).where(ChatMessage.session_id.in_(session_ids)))

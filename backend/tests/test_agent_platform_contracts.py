@@ -33,7 +33,6 @@ class FakeDB:
         self.flushed = False
         self.committed = False
         self.refreshed = []
-        self.committed = False
 
     def add(self, obj):
         self.added.append(obj)
@@ -55,9 +54,6 @@ class FakeDB:
 
     async def refresh(self, obj):
         self.refreshed.append(obj)
-
-    async def commit(self):
-        self.committed = True
 
 
 def make_teacher():
@@ -214,75 +210,34 @@ async def test_create_workflow_preserves_validated_workflow_dag(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_create_agent_rejects_duplicate_agent_for_same_course(monkeypatch):
-    course = SimpleNamespace(id=9, teacher_id=7)
-    existing_agent = make_agent(course_id=9)
-    db = FakeDB()
-    payload = agents.AgentInstanceCreate(
-        course_id=9,
-        name="Another Agent",
-        description="dup",
-        config={},
-        system_prompt="You are helpful.",
-        tools=[],
-        llm_provider="dashscope",
-        llm_model="qwen-max",
-    )
-
-    monkeypatch.setattr(agents, "get_course_or_404", AsyncMock(return_value=course))
-    monkeypatch.setattr(agents, "_get_agent_by_course", AsyncMock(return_value=existing_agent))
-
+async def test_create_agent_rejects_duplicate_agent_for_same_course(scoped_db):
+    s = scoped_db
+    payload = agents.AgentInstanceCreate(course_id=s.a.id, name="Agent", system_prompt="Helpful")
+    await agents.create_agent(payload, s.adapter, s.teacher)
     with pytest.raises(HTTPException) as exc:
-        await agents.create_agent(data=payload, db=db, user=make_teacher())
-
-    assert exc.value.status_code == 409
-    assert "already has an Agent" in exc.value.detail
+        await agents.create_agent(payload, s.adapter, s.teacher)
+    assert exc.value.status_code == 409 and "already has an Agent" in exc.value.detail
 
 
 @pytest.mark.asyncio
-async def test_create_agent_normalizes_provider_from_model(monkeypatch):
-    course = SimpleNamespace(id=9, teacher_id=7)
-    db = FakeDB()
-    payload = agents.AgentInstanceCreate(
-        course_id=9,
-        name="DeepSeek Agent",
-        description="provider normalization",
-        config={},
-        system_prompt="You are helpful.",
-        tools=[],
-        llm_provider="dashscope",
-        llm_model="deepseek-chat",
-    )
-
-    monkeypatch.setattr(agents, "get_course_or_404", AsyncMock(return_value=course))
-    monkeypatch.setattr(agents, "_get_agent_by_course", AsyncMock(return_value=None))
-
-    result = await agents.create_agent(data=payload, db=db, user=make_teacher())
-
-    assert db.added[0].llm_model == "deepseek-chat"
-    assert db.added[0].llm_provider == "deepseek"
-    assert result.llm_provider == "deepseek"
+async def test_create_agent_normalizes_provider_from_model(scoped_db):
+    s = scoped_db
+    result = await agents.create_agent(agents.AgentInstanceCreate(
+        course_id=s.a.id, name="DeepSeek Agent", system_prompt="Helpful",
+        llm_provider="dashscope", llm_model="deepseek-chat"), s.adapter, s.teacher)
+    assert result.llm_model == "deepseek-chat" and result.llm_provider == "deepseek"
 
 
 @pytest.mark.asyncio
-async def test_update_agent_rejects_reassigning_to_course_with_existing_agent(monkeypatch):
-    agent = make_agent(course_id=9)
-    existing_agent = make_agent(course_id=11)
-    existing_agent.id = 88
-    current_course = SimpleNamespace(id=9, teacher_id=7)
-    new_course = SimpleNamespace(id=11, teacher_id=7)
-    db = FakeDB()
-    payload = agents.AgentInstanceUpdate(course_id=11)
-
-    monkeypatch.setattr(agents, "_get_agent_or_404", AsyncMock(return_value=agent))
-    monkeypatch.setattr(agents, "get_course_or_404", AsyncMock(side_effect=[current_course, new_course]))
-    monkeypatch.setattr(agents, "_get_agent_by_course", AsyncMock(return_value=existing_agent))
-
+async def test_update_agent_rejects_reassigning_to_course_with_existing_agent(scoped_db):
+    s = scoped_db
+    source = await agents.create_agent(agents.AgentInstanceCreate(
+        course_id=s.a.id, name="Source", system_prompt="Helpful"), s.adapter, s.teacher)
+    await agents.create_agent(agents.AgentInstanceCreate(
+        course_id=s.b.id, name="Destination", system_prompt="Helpful"), s.adapter, s.teacher)
     with pytest.raises(HTTPException) as exc:
-        await agents.update_agent(agent_id=agent.id, data=payload, db=db, user=make_teacher())
-
-    assert exc.value.status_code == 409
-    assert "would create duplicates" in exc.value.detail
+        await agents.update_agent(source.id, agents.AgentInstanceUpdate(course_id=s.b.id), s.adapter, s.teacher)
+    assert exc.value.status_code == 409 and "would create duplicates" in exc.value.detail
 
 
 @pytest.mark.asyncio

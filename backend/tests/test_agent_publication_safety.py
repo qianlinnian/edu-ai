@@ -27,16 +27,13 @@ def managed_course(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_created_agent_is_an_unpublished_draft(monkeypatch, managed_course):
-    monkeypatch.setattr(agents, "_get_agent_by_course", AsyncMock(return_value=None))
-    db = FakeDB()
+async def test_created_agent_is_an_unpublished_draft(scoped_db):
+    s = scoped_db
     result = await agents.create_agent(
-        agents.AgentInstanceCreate(course_id=9, name="Draft", system_prompt="draft prompt"), db, make_teacher()
-    )
-    assert result.is_active is False
-    assert result.config["workflow_mode"] == "draft"
+        agents.AgentInstanceCreate(course_id=s.a.id, name="Draft", system_prompt="draft prompt"), s.adapter, s.teacher)
+    assert result.is_active is False and result.config["workflow_mode"] == "draft"
     with pytest.raises(ValueError, match="not been published"):
-        create_chat_agent(result, course_id=9)
+        create_chat_agent(result, course_id=s.a.id)
 
 
 @pytest.mark.asyncio

@@ -2,7 +2,7 @@ import asyncio
 from dataclasses import asdict
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import desc, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +23,7 @@ from models.agent import (
     validate_workflow_dag,
 )
 from models.course import Course, Enrollment
+from models.chat import ChatSession
 from models.user import User, UserRole
 
 router = APIRouter()
@@ -51,6 +52,13 @@ class AgentInstanceUpdate(BaseModel):
     llm_provider: str | None = Field(default=None, min_length=1, max_length=50)
     llm_model: str | None = Field(default=None, min_length=1, max_length=100)
     is_active: bool | None = None
+
+    @field_validator("course_id")
+    @classmethod
+    def course_cannot_be_null(cls, value):
+        if value is None:
+            raise ValueError("course_id cannot be null; omit it to keep the current course")
+        return value
 
 
 class AgentInstanceResponse(BaseModel):
@@ -211,6 +219,15 @@ async def _get_agent_by_course(db: AsyncSession, *, course_id: int) -> AgentInst
     return result.scalar_one_or_none()
 
 
+async def _lock_binding_courses(db: AsyncSession, course_ids: set[int]) -> dict[int, Course]:
+    rows = (await db.execute(select(Course).where(Course.id.in_(course_ids)).order_by(Course.id)
+                            .with_for_update(key_share=True).execution_options(populate_existing=True))).scalars().all()
+    courses = {course.id: course for course in rows}
+    if set(courses) != course_ids:
+        raise HTTPException(status_code=404, detail="Course not found")
+    return courses
+
+
 async def _get_workflow_or_404(db: AsyncSession, workflow_id: int) -> AgentWorkflow:
     result = await db.execute(select(AgentWorkflow).where(AgentWorkflow.id == workflow_id))
     workflow = result.scalar_one_or_none()
@@ -241,7 +258,7 @@ async def create_agent(
     db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
-    course = await get_course_or_404(db, data.course_id)
+    course = (await _lock_binding_courses(db, {data.course_id}))[data.course_id]
     ensure_course_manager(course=course, user=user)
 
     if data.template_id is not None:
@@ -306,18 +323,28 @@ async def update_agent(
     db: AsyncSession = Depends(get_db, scope="function"),
     user: User = Depends(get_current_user),
 ):
-    agent = await _get_agent_or_404(db, agent_id, for_update=True)
-    current_course = await get_course_or_404(db, agent.course_id)
+    payload = _normalize_agent_llm_payload(data.model_dump(exclude_unset=True))
+    locked_courses = None
+    if "course_id" in payload:
+        original_course_id = (await db.execute(select(AgentInstance.course_id)
+                              .where(AgentInstance.id == agent_id))).scalar_one_or_none()
+        if original_course_id is None:
+            raise HTTPException(status_code=404, detail="Agent not found")
+        locked_courses = await _lock_binding_courses(db, {original_course_id, payload["course_id"]})
+        agent = await _get_agent_or_404(db, agent_id, for_update=True)
+        if agent.course_id != original_course_id:
+            await db.rollback()
+            raise HTTPException(status_code=409, detail="Agent course changed concurrently; refresh and retry")
+        current_course = locked_courses[agent.course_id]
+    else:
+        agent = await _get_agent_or_404(db, agent_id, for_update=True)
+        current_course = await get_course_or_404(db, agent.course_id)
     ensure_course_manager(course=current_course, user=user)
-    await _freeze_legacy_publication(db, agent)
-
-    payload = data.model_dump(exclude_unset=True)
-    payload = _normalize_agent_llm_payload(payload)
     if payload.get("is_active") is True and not agent.is_active:
         raise HTTPException(status_code=409, detail="Publish the Agent workflow to activate it")
     new_course_id = payload.get("course_id")
     if new_course_id is not None and new_course_id != agent.course_id:
-        new_course = await get_course_or_404(db, new_course_id)
+        new_course = locked_courses[new_course_id]
         ensure_course_manager(course=new_course, user=user)
         existing_agent = await _get_agent_by_course(db, course_id=new_course_id)
         if existing_agent is not None and existing_agent.id != agent.id:
@@ -325,6 +352,12 @@ async def update_agent(
                 status_code=409,
                 detail=f"Course {new_course_id} already has an Agent. Reassigning this agent would create duplicates.",
             )
+        has_workflow = (await db.execute(select(AgentWorkflow.id).where(AgentWorkflow.agent_id == agent.id).limit(1))).scalar_one_or_none()
+        has_session = (await db.execute(select(ChatSession.id).where(ChatSession.agent_id == agent.id).limit(1))).scalar_one_or_none()
+        if agent.is_active or (agent.config or {}).get("workflow_mode") != "draft" or has_workflow is not None or has_session is not None:
+            raise HTTPException(status_code=409, detail="Only an empty inactive draft Agent can change course; create a new Agent to preserve course history")
+
+    await _freeze_legacy_publication(db, agent)
 
     template_id = payload.get("template_id")
     if template_id is not None:

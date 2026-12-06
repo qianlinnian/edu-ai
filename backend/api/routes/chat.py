@@ -59,7 +59,8 @@ async def _build_history_messages(session_id: int, db: AsyncSession) -> list[dic
 
 
 async def _resolve_agent(*, data: ChatRequest, db: AsyncSession) -> AgentInstance:
-    result = await db.execute(select(AgentInstance).where(AgentInstance.id == data.agent_id))
+    result = await db.execute(select(AgentInstance).where(AgentInstance.id == data.agent_id)
+                              .with_for_update(read=True).execution_options(populate_existing=True))
     agent = result.scalar_one_or_none()
     if not agent:
         raise HTTPException(status_code=404, detail="Agent not found")
@@ -73,7 +74,8 @@ async def _resolve_agent(*, data: ChatRequest, db: AsyncSession) -> AgentInstanc
 
 
 async def _resolve_course(*, data: ChatRequest, db: AsyncSession) -> Course:
-    result = await db.execute(select(Course).where(Course.id == data.course_id))
+    result = await db.execute(select(Course).where(Course.id == data.course_id)
+                              .with_for_update(read=True, key_share=True).execution_options(populate_existing=True))
     course = result.scalar_one_or_none()
     if not course:
         raise HTTPException(status_code=404, detail="Course not found")
@@ -103,7 +105,7 @@ async def _resolve_chat_session(
         select(ChatSession).where(
             ChatSession.id == data.session_id,
             ChatSession.user_id == user.id,
-        )
+        ).with_for_update().execution_options(populate_existing=True)
     )
     session = result.scalar_one_or_none()
     if not session:
@@ -135,12 +137,27 @@ async def _prepare_chat(
     return agent, session, history[:-1] if history else []
 
 
+async def _lock_reply_session(db: AsyncSession, session: ChatSession) -> ChatSession:
+    course_id, session_id, user_id = session.course_id, session.id, session.user_id
+    course = (await db.execute(select(Course.id).where(Course.id == course_id)
+              .with_for_update(read=True, key_share=True))).scalar_one_or_none()
+    if course is None:
+        raise HTTPException(status_code=404, detail="Course was deleted while generating the reply")
+    current = (await db.execute(select(ChatSession).where(ChatSession.id == session_id,
+               ChatSession.course_id == course_id, ChatSession.user_id == user_id)
+               .with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
+    if current is None:
+        raise HTTPException(status_code=404, detail="Session was deleted while generating the reply")
+    return current
+
+
 async def _save_assistant_message(
     *,
     db: AsyncSession,
     session: ChatSession,
     content: str,
 ) -> ChatMessage:
+    session = await _lock_reply_session(db, session)
     assistant_msg = ChatMessage(
         session_id=session.id,
         role="assistant",
@@ -162,6 +179,9 @@ async def send_message(
     agent, session, history = await _prepare_chat(data=data, db=db, user=user)
 
     qa_agent = create_chat_agent(agent, course_id=data.course_id, context={"db": db, "user": user})
+    # Persist the accepted turn and release Course/Agent locks before model I/O,
+    # matching the streaming endpoint's failure and history semantics.
+    await db.commit()
     response = await qa_agent.chat(
         query=data.message,
         history=history,
@@ -287,7 +307,7 @@ async def delete_session(
         select(ChatSession).where(
             ChatSession.id == session_id,
             ChatSession.user_id == user.id,
-        )
+        ).with_for_update().execution_options(populate_existing=True)
     )
     session = session_result.scalar_one_or_none()
     if not session:
