@@ -4,6 +4,8 @@ EduAI 是一个面向课程场景的 AI Agent 平台，支持课程知识库问�
 
 如果需要了解仓库整体能力、模块结构和测试材料，请先阅读：[Intro_pro_readme.md](Intro_pro_readme.md)。
 
+账号注册、停用与令牌校验规则见：[账号准入与认证边界](docs/authentication-boundaries.md)。
+
 ## 当前推荐启动方式
 
 日常开发建议采用“Docker 启动基础设施 + 本地 Conda 启动后端/Worker + 本地启动前端”的方式。

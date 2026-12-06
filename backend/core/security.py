@@ -39,15 +39,26 @@ async def get_current_user(token: str = Depends(oauth2_scheme), db: AsyncSession
         headers={"WWW-Authenticate": "Bearer"},
     )
     try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[ALGORITHM])
-        user_id: str = payload.get("sub")
-        if user_id is None:
+        payload = jwt.decode(
+            token, settings.SECRET_KEY, algorithms=[ALGORITHM], options={"require_exp": True, "require_sub": True}
+        )
+        user_id = payload["sub"]
+        if (
+            not isinstance(user_id, str)
+            or not 1 <= len(user_id) <= 10
+            or not user_id.isascii()
+            or not user_id.isdigit()
+            or user_id.startswith("0")
+        ):
             raise credentials_exception
-    except JWTError:
-        raise credentials_exception
+        user_id = int(user_id)
+        if user_id > 2_147_483_647:
+            raise credentials_exception
+    except (JWTError, TypeError, ValueError, OverflowError):
+        raise credentials_exception from None
 
-    result = await db.execute(select(User).where(User.id == int(user_id)))
+    result = await db.execute(select(User).where(User.id == user_id).execution_options(populate_existing=True))
     user = result.scalar_one_or_none()
-    if user is None:
+    if user is None or not user.is_active:
         raise credentials_exception
     return user
