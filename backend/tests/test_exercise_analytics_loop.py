@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from sqlalchemy import select
 
 import pytest
 
@@ -114,31 +115,18 @@ def make_knowledge_unit(*, knowledge_unit_id=101, course_id=3, name="Loops"):
 
 
 @pytest.mark.asyncio
-async def test_create_attempt_updates_mastery_after_successful_answer():
-    exercise = make_pool_exercise()
-    db = FakeDB(
-        results=[
-            FakeResult(scalar=exercise),
-            FakeResult(scalars=[101]),
-            FakeResult(scalar=None),
-        ]
-    )
-
+async def test_create_attempt_updates_mastery_after_successful_answer(scoped_db):
+    s = scoped_db
+    exercise = make_pool_exercise(kp_ids=[s.ka.id])
+    exercise.id, exercise.course_id = None, s.a.id
+    s.db.add(exercise)
+    s.db.flush()
     attempt = await exercise_engine.create_attempt_and_update_mastery(
-        db,
-        student_id=11,
-        exercise_id=exercise.id,
-        generated_exercise_id=None,
-        student_answer="A",
-    )
-
-    mastery = next(item for item in db.added if isinstance(item, StudentKnowledgeMastery))
-
-    assert attempt.is_correct is True
-    assert attempt.score == 100.0
-    assert mastery.attempt_count == 1
-    assert mastery.correct_count == 1
-    assert mastery.mastery_score == 0.65
+        s.adapter, student_id=s.student.id, exercise_id=exercise.id,
+        generated_exercise_id=None, student_answer="A")
+    mastery = s.db.scalar(select(StudentKnowledgeMastery))
+    assert attempt.is_correct is True and attempt.score == 100.0
+    assert (mastery.attempt_count, mastery.correct_count, mastery.mastery_score) == (1, 1, 0.65)
 
 
 @pytest.mark.asyncio
@@ -246,29 +234,18 @@ async def test_submit_attempt_returns_alert_refresh_metadata(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_generated_attempt_skips_missing_knowledge_points():
-    exercise = make_generated_exercise()
-    db = FakeDB(
-        results=[
-            FakeResult(scalar=exercise),
-            FakeResult(scalars=[101]),
-            FakeResult(scalar=None),
-        ]
-    )
-
+async def test_generated_attempt_skips_missing_knowledge_points(scoped_db):
+    s = scoped_db
+    exercise = make_generated_exercise(kp_ids=[s.ka.id, 999999])
+    exercise.id, exercise.course_id, exercise.student_id = None, s.a.id, s.student.id
+    s.db.add(exercise)
+    s.db.flush()
     attempt = await exercise_engine.create_attempt_and_update_mastery(
-        db,
-        student_id=11,
-        exercise_id=None,
-        generated_exercise_id=exercise.id,
-        student_answer="A",
-    )
-
-    mastery_rows = [item for item in db.added if isinstance(item, StudentKnowledgeMastery)]
-
+        s.adapter, student_id=s.student.id, exercise_id=None,
+        generated_exercise_id=exercise.id, student_answer="A")
+    rows = s.db.scalars(select(StudentKnowledgeMastery)).all()
     assert attempt.is_correct is True
-    assert len(mastery_rows) == 1
-    assert mastery_rows[0].knowledge_unit_id == 101
+    assert len(rows) == 1 and rows[0].knowledge_unit_id == s.ka.id
 
 
 @pytest.mark.asyncio
@@ -349,72 +326,21 @@ async def test_generate_targeted_exercises_prefers_course_agent_llm_config(monke
 
 
 @pytest.mark.asyncio
-async def test_learning_loop_smoke_from_attempt_to_alert_to_next_exercise(monkeypatch):
-    attempt_exercise = make_pool_exercise(kp_ids=[301])
-    attempt_exercise.id = 51
-    attempt_exercise.answer = "B"
-    attempt_exercise.explanation = "B is correct."
-
-    attempt_db = FakeDB(
-        results=[
-            FakeResult(scalar=attempt_exercise),
-            FakeResult(scalars=[301]),
-            FakeResult(scalar=None),
-        ]
-    )
-
+async def test_learning_loop_smoke_from_attempt_to_alert_to_next_exercise(scoped_db):
+    s = scoped_db
+    exercise = make_pool_exercise(kp_ids=[s.ka.id])
+    exercise.id, exercise.course_id, exercise.answer = None, s.a.id, "B"
+    s.db.add(exercise)
+    s.db.flush()
     attempt = await exercise_engine.create_attempt_and_update_mastery(
-        attempt_db,
-        student_id=21,
-        exercise_id=51,
-        generated_exercise_id=None,
-        student_answer="A",
-    )
-    mastery = next(item for item in attempt_db.added if isinstance(item, StudentKnowledgeMastery))
-
-    alert_db = FakeDB(
-        results=[
-            FakeResult(rows=[(mastery, make_knowledge_unit(knowledge_unit_id=301, name="Functions"))]),
-            FakeResult(scalars=[]),
-            FakeResult(scalar=None),
-        ]
-    )
-    created_alerts = await analytics_engine.refresh_learning_alerts(alert_db, course_id=3, student_id=21)
-
-    next_exercise = make_pool_exercise(kp_ids=[301])
-    next_exercise.id = 52
-    next_exercise.answer = "B"
-    next_exercise.explanation = "B is correct."
-    next_exercise_db = FakeDB(results=[FakeResult(scalars=[next_exercise])])
-
-    async def fake_knowledge_context(*args, **kwargs):
-        return [
-            {
-                "id": 301,
-                "name": "Functions",
-                "description": "desc",
-                "difficulty": 2,
-                "mastery_score": mastery.mastery_score,
-                "attempt_count": mastery.attempt_count,
-                "correct_count": mastery.correct_count,
-            }
-        ]
-
-    monkeypatch.setattr(exercise_engine, "_get_knowledge_context", fake_knowledge_context)
-
+        s.adapter, student_id=s.student.id, exercise_id=exercise.id,
+        generated_exercise_id=None, student_answer="A")
+    mastery = s.db.scalar(select(StudentKnowledgeMastery))
+    alerts = await analytics_engine.refresh_learning_alerts(s.adapter, course_id=s.a.id, student_id=s.student.id)
     generated = await exercise_engine.generate_targeted_exercises(
-        next_exercise_db,
-        student_id=21,
-        course_id=3,
-        knowledge_point_ids=[],
-        exercise_type=ExerciseType.CHOICE,
-        difficulty=2,
-        count=1,
-        use_llm=False,
-    )
-
-    assert attempt.is_correct is False
-    assert mastery.mastery_score == 0.35
-    assert created_alerts == 1
-    assert generated["target_knowledge_points"][0]["knowledge_unit_id"] == 301
+        s.adapter, student_id=s.student.id, course_id=s.a.id, knowledge_point_ids=[],
+        exercise_type=ExerciseType.CHOICE, difficulty=2, count=1, use_llm=False)
+    assert attempt.is_correct is False and mastery.mastery_score == 0.35
+    assert alerts == 1
+    assert generated["target_knowledge_points"][0]["knowledge_unit_id"] == s.ka.id
     assert generated["exercises"][0]["source"] == "pool"

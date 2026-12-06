@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from core.normalization import extract_json_value
+from core.learning_state import lock_mastery_async
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -137,6 +138,13 @@ async def create_attempt_and_update_mastery(
         student_answer=student_answer,
     )
 
+    # Lock the parent before taking exercise FK / mastery locks. This permits
+    # concurrent grading but prevents a delete-course / alert FK lock cycle.
+    course = (await db.execute(select(Course.id).where(Course.id == evaluation.course_id)
+              .with_for_update(read=True, key_share=True))).scalar_one_or_none()
+    if course is None:
+        raise ValueError("Course not found")
+
     attempt = ExerciseAttempt(
         student_id=student_id,
         exercise_id=exercise_id,
@@ -182,24 +190,9 @@ async def _update_mastery(
     now = datetime.now(timezone.utc)
     score_ratio = normalize_score_ratio(score)
 
-    for kp_id in valid_knowledge_point_ids:
-        result = await db.execute(
-            select(StudentKnowledgeMastery).where(
-                StudentKnowledgeMastery.student_id == student_id,
-                StudentKnowledgeMastery.knowledge_unit_id == kp_id,
-            )
-        )
-        mastery = result.scalar_one_or_none()
-        if mastery is None:
-            mastery = StudentKnowledgeMastery(
-                student_id=student_id,
-                knowledge_unit_id=kp_id,
-                mastery_score=DEFAULT_INITIAL_MASTERY,
-                attempt_count=0,
-                correct_count=0,
-            )
-            db.add(mastery)
-            await db.flush()
+    for kp_id in sorted(set(valid_knowledge_point_ids)):
+        mastery = await lock_mastery_async(db, student_id=student_id, knowledge_unit_id=kp_id,
+                                          initial_score=DEFAULT_INITIAL_MASTERY)
 
         apply_mastery_update(mastery, score_ratio=score_ratio, is_correct=is_correct, assessed_at=now)
 
@@ -232,7 +225,11 @@ def apply_mastery_update(
     mastery.correct_count += 1 if is_correct else 0
     outcome = derive_mastery_outcome(score_ratio=score_ratio, is_correct=is_correct)
     mastery.mastery_score = blend_mastery_score(previous_mastery=mastery.mastery_score, outcome=outcome)
-    mastery.last_assessed_at = assessed_at
+    previous = mastery.last_assessed_at
+    if previous is not None:
+        previous = previous.replace(tzinfo=timezone.utc) if previous.tzinfo is None else previous
+    assessed_at = assessed_at.replace(tzinfo=timezone.utc) if assessed_at.tzinfo is None else assessed_at
+    mastery.last_assessed_at = max(previous, assessed_at) if previous is not None else assessed_at
 
 
 def _clamp_int(value: int, *, minimum: int, maximum: int) -> int:

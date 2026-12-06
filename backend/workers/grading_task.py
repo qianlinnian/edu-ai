@@ -13,6 +13,7 @@ from agent_core.config import published_model_settings
 from agent_core.agent_base import AgentConfig, GradingAgent, build_grading_dimensions
 from agent_core.llm_provider import get_llm_provider
 from core.config import get_settings
+from core.learning_state import lock_mastery
 from core.normalization import normalize_bounded_score, normalize_string_list
 from education.exercise_engine import DEFAULT_INITIAL_MASTERY, apply_mastery_update
 from models.agent import AgentInstance
@@ -608,35 +609,25 @@ def _update_mastery_from_grading(
     if not knowledge_point_scores:
         return
 
-    now = datetime.now(timezone.utc)
+    scores = {}
     for raw_kp_id, score_100 in knowledge_point_scores.items():
         try:
             kp_id = int(raw_kp_id)
         except (TypeError, ValueError):
             continue
+        if kp_id not in scores or str(raw_kp_id).strip() == str(kp_id):
+            scores[kp_id] = score_100
 
+    now = datetime.now(timezone.utc)
+    for kp_id, score_100 in sorted(scores.items()):
         knowledge_unit = db.execute(select(KnowledgeUnit.id).where(
             KnowledgeUnit.id == kp_id, KnowledgeUnit.course_id == course_id,
         )).scalar_one_or_none()
         if knowledge_unit is None:
             continue
 
-        mastery = db.execute(
-            select(StudentKnowledgeMastery).where(
-                StudentKnowledgeMastery.student_id == student_id,
-                StudentKnowledgeMastery.knowledge_unit_id == kp_id,
-            )
-        ).scalar_one_or_none()
-        if mastery is None:
-            mastery = StudentKnowledgeMastery(
-                student_id=student_id,
-                knowledge_unit_id=kp_id,
-                mastery_score=DEFAULT_INITIAL_MASTERY,
-                attempt_count=0,
-                correct_count=0,
-            )
-            db.add(mastery)
-            db.flush()
+        mastery = lock_mastery(db, student_id=student_id, knowledge_unit_id=kp_id,
+                              initial_score=DEFAULT_INITIAL_MASTERY)
 
         score_ratio = min(max(float(score_100) / 100.0, 0.0), 1.0)
         is_correct = score_ratio >= 0.6

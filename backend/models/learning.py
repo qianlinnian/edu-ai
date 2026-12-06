@@ -1,11 +1,12 @@
 from datetime import datetime, timezone
-from sqlalchemy import String, Text, Integer, Float, DateTime, ForeignKey, JSON, Boolean
+from sqlalchemy import String, Text, Integer, Float, DateTime, ForeignKey, JSON, Boolean, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 from core.database import Base
 
 
 class StudentKnowledgeMastery(Base):
     __tablename__ = "student_knowledge_mastery"
+    __table_args__ = (UniqueConstraint("student_id", "knowledge_unit_id", name="uq_mastery_student_knowledge"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     student_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)

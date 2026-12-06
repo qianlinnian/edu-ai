@@ -6,7 +6,8 @@ from sqlalchemy.orm import Session, sessionmaker
 import models  # noqa: F401  # 触发表注册
 from core.config import get_settings
 from core.security import hash_password
-from models.course import Course, Enrollment, KnowledgeRelation, KnowledgeUnit
+from models.course import Course, KnowledgeRelation, KnowledgeUnit
+from core.learning_state import enrollment_insert
 from models.user import User, UserRole
 
 settings = get_settings()
@@ -64,15 +65,8 @@ def get_or_create_course(
     return course
 
 
-def ensure_enrollment(session: Session, student_id: int, course_id: int) -> None:
-    existing = session.execute(
-        select(Enrollment).where(
-            Enrollment.student_id == student_id,
-            Enrollment.course_id == course_id,
-        )
-    ).scalar_one_or_none()
-    if not existing:
-        session.add(Enrollment(student_id=student_id, course_id=course_id))
+def ensure_enrollment(session: Session, student_id: int, course_id: int) -> bool:
+    return session.execute(enrollment_insert(session, student_id=student_id, course_id=course_id)).scalar_one_or_none() is not None
 
 
 def ensure_java_knowledge_graph(session: Session, java_course: Course) -> None:

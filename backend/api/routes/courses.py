@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
 
 from core.course_helpers import get_course_or_404
 from core.background_jobs import enqueue_job_async
+from core.learning_state import enrollment_insert
 from core.database import get_db
 from core.permissions import ensure_course_access, ensure_course_manager
 from core.security import get_current_user
@@ -193,33 +194,23 @@ async def get_course(
 async def enroll_course(course_id: int, db: AsyncSession = Depends(get_db, scope="function"), user: User = Depends(get_current_user)):
     if user.role != UserRole.STUDENT:
         raise HTTPException(status_code=403, detail="Only students can enroll in courses")
-    await get_course_or_404(db, course_id)
-    existing = await db.execute(
-        select(Enrollment).where(Enrollment.student_id == user.id, Enrollment.course_id == course_id)
-    )
-    if existing.scalar_one_or_none() is not None:
-        return {"message": "already_enrolled"}
-    enrollment = Enrollment(student_id=user.id, course_id=course_id)
-    db.add(enrollment)
-    await db.flush()
+    await get_course_or_404(db, course_id, for_key_share=True)
+    inserted = (await db.execute(enrollment_insert(db, student_id=user.id, course_id=course_id))).scalar_one_or_none()
     await db.commit()
-    return {"message": "enrolled"}
+    return {"message": "enrolled" if inserted is not None else "already_enrolled"}
 
 
 @router.delete("/{course_id}/enroll")
 async def unenroll_course(course_id: int, db: AsyncSession = Depends(get_db, scope="function"), user: User = Depends(get_current_user)):
     if user.role != UserRole.STUDENT:
         raise HTTPException(status_code=403, detail="Only students can unenroll from courses")
-    await get_course_or_404(db, course_id)
-    existing = await db.execute(
-        select(Enrollment).where(Enrollment.student_id == user.id, Enrollment.course_id == course_id)
-    )
-    enrollment = existing.scalar_one_or_none()
-    if enrollment is None:
+    await get_course_or_404(db, course_id, for_key_share=True)
+    removed = (await db.execute(delete(Enrollment).where(
+        Enrollment.student_id == user.id, Enrollment.course_id == course_id,
+    ).returning(Enrollment.id))).scalar_one_or_none()
+    if removed is None:
         raise HTTPException(status_code=404, detail="Enrollment not found")
 
-    await db.delete(enrollment)
-    await db.flush()
     await db.commit()
     return {"message": "unenrolled"}
 

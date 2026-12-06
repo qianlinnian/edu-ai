@@ -3,6 +3,8 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy import select
+from models.course import Enrollment
 
 from api.routes import auth, courses
 from models.user import UserRole
@@ -143,34 +145,26 @@ async def test_update_course_returns_409_for_duplicate_code(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_enroll_course_commits_before_returning(monkeypatch):
-    db = FakeDB(results=[FakeResult(scalar=None), FakeResult(scalar=None)])
-    
-    async def fake_get_course_or_404(*args, **kwargs):
-        return SimpleNamespace(id=9)
-    
-    monkeypatch.setattr(courses, "get_course_or_404", fake_get_course_or_404)
-
-    result = await courses.enroll_course(course_id=9, db=db, user=make_student())
-
-    assert db.flushed is True
-    assert db.committed is True
+async def test_enroll_course_commits_before_returning(scoped_db):
+    s = scoped_db
+    result = await courses.enroll_course(s.b.id, s.adapter, s.student)
     assert result == {"message": "enrolled"}
+    assert not s.db.in_transaction()
+    with s.sessions() as reader:
+        assert reader.scalar(select(Enrollment.id).where(
+            Enrollment.student_id == s.student.id, Enrollment.course_id == s.b.id)) is not None
+    assert (await courses.enroll_course(s.b.id, s.adapter, s.student))["message"] == "already_enrolled"
 
 
 @pytest.mark.asyncio
-async def test_unenroll_course_commits_before_returning(monkeypatch):
-    enrollment = SimpleNamespace(student_id=21, course_id=9)
-    db = FakeDB(results=[FakeResult(scalar=enrollment)])
-    
-    async def fake_get_course_or_404(*args, **kwargs):
-        return SimpleNamespace(id=9)
-    
-    monkeypatch.setattr(courses, "get_course_or_404", fake_get_course_or_404)
-
-    result = await courses.unenroll_course(course_id=9, db=db, user=make_student())
-
-    assert db.deleted == [enrollment]
-    assert db.flushed is True
-    assert db.committed is True
+async def test_unenroll_course_commits_before_returning(scoped_db):
+    s = scoped_db
+    result = await courses.unenroll_course(s.a.id, s.adapter, s.student)
     assert result == {"message": "unenrolled"}
+    assert not s.db.in_transaction()
+    with s.sessions() as reader:
+        assert reader.scalar(select(Enrollment.id).where(
+            Enrollment.student_id == s.student.id, Enrollment.course_id == s.a.id)) is None
+    with pytest.raises(HTTPException) as exc:
+        await courses.unenroll_course(s.a.id, s.adapter, s.student)
+    assert exc.value.status_code == 404

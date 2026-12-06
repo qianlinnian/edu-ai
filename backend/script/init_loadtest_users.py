@@ -11,8 +11,8 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from models.user import User, UserRole
-from seed import SessionLocal, ensure_enrollment, get_or_create_course, get_or_create_user
+from models.user import User, UserRole  # noqa: E402 - script adds the backend path above
+from seed import SessionLocal, ensure_enrollment, get_or_create_course, get_or_create_user  # noqa: E402
 
 
 DEFAULT_COURSES = (
@@ -116,10 +116,8 @@ def main() -> None:
                 else:
                     created_users += 1
 
-                before_links = len(session.new)
                 for course in courses:
-                    ensure_enrollment(session, user.id, course.id)
-                enrollment_links += max(len(session.new) - before_links, 0)
+                    enrollment_links += int(ensure_enrollment(session, user.id, course.id))
 
             session.commit()
         except Exception:
