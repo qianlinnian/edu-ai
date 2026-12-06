@@ -1,4 +1,5 @@
 from functools import lru_cache
+from pathlib import Path
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings
 
@@ -60,7 +61,10 @@ class Settings(BaseSettings):
     # CORS
     CORS_ORIGINS: list[str] = ["http://localhost:5173", "http://localhost:3000"]
 
-    model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
+    model_config = {
+        "env_file": Path(__file__).resolve().parents[1] / ".env",
+        "env_file_encoding": "utf-8",
+    }
 
     @field_validator("DEBUG", mode="before")
     @classmethod

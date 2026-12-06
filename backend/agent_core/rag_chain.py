@@ -24,6 +24,16 @@ async def retrieve_chunks(
     similarity_threshold: float | None = None,
 ) -> list[ResourceChunk]:
     """Retrieve the most relevant chunks for a query within one course."""
+    indexed = await db.execute(
+        select(ResourceChunk.id)
+        .where(
+            ResourceChunk.course_id == course_id,
+            ResourceChunk.embedding.is_not(None),
+        )
+        .limit(1)
+    )
+    if indexed.scalar_one_or_none() is None:
+        return []
     query_embedding = await embed_query(query)
 
     distance = ResourceChunk.embedding.cosine_distance(query_embedding)

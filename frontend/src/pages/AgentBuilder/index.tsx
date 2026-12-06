@@ -13,14 +13,14 @@ import ReactFlow, {
   Position,
 } from 'reactflow'
 import 'reactflow/dist/style.css'
-import { Alert, Button, Drawer, Form, Input, InputNumber, Select, Tag, message } from 'antd'
+import { Alert, AutoComplete, Button, Drawer, Form, Input, InputNumber, Select, Tag, message } from 'antd'
 import { DeleteOutlined, EyeOutlined, PlayCircleOutlined, SaveOutlined } from '@ant-design/icons'
 import { agentAPI, courseAPI, getErrorMessage } from '../../services/api'
 
 import {
   NODE_TYPES_CONFIG, NODE_TYPE_META, LOCAL_TEMPLATE_ITEMS, defaultNodeData,
   buildDefaultNodes, buildDefaultEdges, hydrateWorkflowNodes, buildTemplateNodes,
-  buildWorkflowPayload, validateWorkflow, inferProviderFromModel,
+  buildWorkflowPayload, buildPreviewKey, validateWorkflow, inferProviderFromModel,
   loadCourseAgent,
   type CourseItem, type TemplateItem, type AgentItem, type WorkflowItem, type BuilderNodeType,
 } from './workflow'
@@ -94,6 +94,7 @@ export default function AgentBuilder() {
   const [form] = Form.useForm()
 
   const validation = useMemo(() => validateWorkflow(nodes, edges, selectedCourse), [edges, nodes, selectedCourse])
+  const previewKey = buildPreviewKey(nodes, edges, selectedCourse)
   const templateOptions = useMemo(() => [...LOCAL_TEMPLATE_ITEMS, ...templates], [templates])
   const selectedTemplateItem = useMemo(
     () => templateOptions.find((item) => item.id === selectedTemplate) ?? null,
@@ -108,7 +109,7 @@ export default function AgentBuilder() {
     testVersion.current += 1
     setTestResult(null)
     setTestError('')
-  }, [nodes, edges, selectedCourse])
+  }, [previewKey, testMessage])
 
   const handleTest = async () => {
     setPreviewOpen(true)
@@ -545,9 +546,12 @@ export default function AgentBuilder() {
               </>
             )}
             {['llm_node', 'grading_node', 'exercise_node'].includes(selectedNode.data.nodeType) && (<>
-              <Form.Item label="模型" name="model">
-                <Select
+              <Form.Item label="模型" name="model" normalize={(value: string) => value.trim()}>
+                <AutoComplete
+                  placeholder="选择预设，或输入供应商提供的完整模型 ID"
+                  filterOption={(input, option) => String(option?.value || '').toLowerCase().includes(input.toLowerCase())}
                   options={[
+                    { value: 'qwen3.8-flash', label: '通义千问 qwen3.8-flash' },
                     { value: 'qwen-max', label: '通义千问 qwen-max' },
                     { value: 'deepseek-flash', label: 'DeepSeek Flash' },
                     { value: 'glm-4', label: '智谱 GLM-4' },

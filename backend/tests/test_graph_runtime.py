@@ -326,11 +326,13 @@ async def test_retrieval_applies_cosine_similarity_filter(monkeypatch):
     class DB:
         async def execute(self, statement):
             statements.append(statement)
+            if len(statements) == 1:
+                return SimpleNamespace(scalar_one_or_none=lambda: 1)
             return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
 
     monkeypatch.setattr(rag_chain, "embed_query", lambda query: asyncio.sleep(0, result=[0.1, 0.2]))
     await rag_chain.retrieve_chunks(DB(), 9, "hello", top_k=8, similarity_threshold=0.75)
-    compiled = statements[0].compile()
+    compiled = statements[-1].compile()
     assert "<=" in str(compiled)
     assert 0.25 in compiled.params.values()
     assert 9 in compiled.params.values()

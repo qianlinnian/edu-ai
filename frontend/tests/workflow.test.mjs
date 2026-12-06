@@ -8,17 +8,39 @@ import ts from 'typescript'
 const source = await readFile(new URL('../src/pages/AgentBuilder/workflow.ts', import.meta.url), 'utf8')
 const { outputText } = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.ESNext } })
 const {
-  buildDefaultNodes, buildDefaultEdges, buildWorkflowPayload,
-  defaultNodeData, validateWorkflow,
+  buildDefaultNodes, buildDefaultEdges, buildWorkflowPayload, buildPreviewKey,
+  defaultNodeData, validateWorkflow, inferProviderFromModel,
   loadCourseAgent,
 } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
 
 const makeNode = (id, type, data = {}) => ({ id, data: { ...defaultNodeData(type, 9), ...data } })
 
+test('preview result survives canvas measurements but expires after executable edits', () => {
+  const nodes = buildDefaultNodes('deepseek-flash', 9)
+  const edges = buildDefaultEdges()
+  const key = buildPreviewKey(nodes, edges, 9)
+  const measured = nodes.map((node) => ({ ...node, width: 150, height: 40, selected: true,
+    position: { x: 1, y: 2 }, data: { ...node.data, executed: true } }))
+  assert.equal(buildPreviewKey(measured, edges, 9), key)
+  const edited = nodes.map((node) => ({ ...node, data: { ...node.data, systemPrompt: 'new instructions' } }))
+  assert.notEqual(buildPreviewKey(edited, edges, 9), key)
+  assert.notEqual(buildPreviewKey(nodes, edges.slice(1), 9), key)
+  assert.notEqual(buildPreviewKey(nodes, edges, 10), key)
+})
+
 test('default QA canvas is executable', () => {
   const result = validateWorkflow(buildDefaultNodes('qwen-max', 9), buildDefaultEdges(), 9)
   assert.deepEqual(result.saveErrors, [])
   assert.deepEqual(result.publishErrors, [])
+})
+
+test('new provider model IDs survive canvas save without a fixed model catalog', () => {
+  const nodes = buildDefaultNodes('qwen3.8-flash', 9)
+  const payload = buildWorkflowPayload(nodes, buildDefaultEdges())
+  assert.equal(payload.nodes.find((node) => node.data.nodeType === 'llm_node').data.model, 'qwen3.8-flash')
+  assert.equal(inferProviderFromModel('qwen3.8-flash'), 'dashscope')
+  assert.equal(inferProviderFromModel('glm-4'), 'zhipu')
+  assert.deepEqual(validateWorkflow(payload.nodes, payload.edges, 9).publishErrors, [])
 })
 
 test('condition handles survive save and both branches are valid', () => {

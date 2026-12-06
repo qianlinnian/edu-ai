@@ -98,6 +98,18 @@ npm run build
 
 ## 模型网关与依赖
 
+模型配置支持选择预设或输入完整模型 ID，不再受前端固定列表限制。后端始终从 `backend/.env` 读取配置，与启动目录无关；已有进程需重启后读取更新。课程没有已索引分块时，RAG 直接返回空上下文，不调用 Embedding。试运行结果只在图配置、连线、课程或测试输入改变时失效，节点尺寸、选中状态和执行高亮不会清掉结果。
+
+2026-12-06 已使用真实 `deepseek-flash`、`glm-4` 完成鉴权及九项接口验收：连线顺序、上游结果传递、改线、条件两个出口、空课程检索、批改/练习/学情结构化输出，以及草稿与发布快照隔离、重新发布和 SSE。另在实际 AgentBuilder 页面确认 DeepSeek 输出 `7` 后传给智谱得到 `42`，展示四节点路径，并验证修改输入清除旧结果。独立 TCP 连接也收到相同顺序的节点事件、答案 `42` 和最终 `done`。该短答案仅产生一个文本 chunk，不代表已验证长答案的多 chunk 表现。按本轮要求跳过通义及有资料课程的真实 Embedding/RAG，未声称它们通过。
+
+可显式复跑真实接口验收（会调用供应商）：
+
+```powershell
+python backend/script/verify_live_agent.py --model deepseek-flash --providers zhipu,deepseek --skip-embedding-rag --report .task-state/live-agent-report.json
+```
+
+脚本使用一次性签名密钥、正常鉴权和随机 PostgreSQL schema，最后删除自建 schema；报告只包含合成数据、执行路径和脱敏状态。`serve_live_canvas.py` 可启动默认 15 分钟的临时页面后端，打印专用 Vite 配置与 URL；依照输出在 frontend 运行 `npm run dev -- --config <配置文件>`。它只监听回环地址，限制 Host、Origin 和具体测试路由，不放行认证、资源上传或删除接口。使用结束后 POST `http://127.0.0.1:8015/__live_fixture__/stop`，停止对应 Vite 进程，并确认 `cleanup_complete`；异常退出应人工核查自建 schema 和生成的三个画布文件。后端 Docker 构建上下文排除 `.env` 系列配置、本地虚拟环境及缓存。
+
 FastAPI、LangChain 和 OpenAI SDK 的版本约束与本次验证环境对齐；安装依赖还需以 `pip install --dry-run --ignore-installed -r backend/requirements.txt` 检查干净解析，不能仅用当前环境的 `pip check` 代替。
 
 文本对话可通过 `DASHSCOPE_BASE_URL`、`ZHIPU_BASE_URL`、`DEEPSEEK_BASE_URL` 配置对应官方兼容网关；默认使用现有北京通义、智谱和 DeepSeek 地址。`LLM_REQUEST_TIMEOUT_SECONDS` 默认 60 秒，不做隐式自动重试。Embedding 保留原有模型与向量维度，不因本次对话接入重构而切换索引模型；地域、模型账号及网络连通仍需真实配置验证。

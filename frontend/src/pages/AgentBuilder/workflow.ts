@@ -210,6 +210,19 @@ export function buildWorkflowPayload(nodes: Node[], edges: Edge[]) {
   }
 }
 
+// React Flow updates selection and measured dimensions during a run. Only
+// changes to the executable graph should invalidate its pending result.
+export function buildPreviewKey(nodes: Node[], edges: Edge[], courseId?: number) {
+  return JSON.stringify({
+    courseId,
+    nodes: nodes.map((node) => {
+      const { executed: _executed, ...data } = node.data
+      return { id: node.id, data }
+    }),
+    edges: edges.map(({ source, target, sourceHandle, targetHandle }) => ({ source, target, sourceHandle, targetHandle })),
+  })
+}
+
 export function validateWorkflow(nodes: Node[], edges: Edge[], selectedCourse?: number): WorkflowValidation {
   const saveErrors: string[] = []
   const publishErrors: string[] = []
