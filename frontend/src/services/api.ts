@@ -1,5 +1,7 @@
 import axios from 'axios'
 import { useAuthStore } from '../hooks/useAuthStore'
+import { streamSSE, type SSECallbacks } from './sse'
+export type { SSECallbacks } from './sse'
 
 const api = axios.create({
   baseURL: '/api/v1',
@@ -34,18 +36,6 @@ type RequestConfig = {
   headers?: Record<string, string>
   params?: Record<string, unknown>
   responseType?: 'blob'
-}
-
-type SSEChunkCallback = (content: string) => void
-type SSEDoneCallback = (sessionId: number, messageId: number) => void
-type SSEErrorCallback = (detail: string) => void
-type SSEAbortCallback = () => void
-
-export interface SSECallbacks {
-  onChunk: SSEChunkCallback
-  onDone: SSEDoneCallback
-  onError: SSEErrorCallback
-  onAbort?: SSEAbortCallback
 }
 
 function buildAuthConfig(authToken?: string, config: RequestConfig = {}): RequestConfig {
@@ -85,106 +75,12 @@ export function createAbortController(): AbortController {
 }
 
 export function fetchSSE(
-  url: string,
-  body: Record<string, unknown>,
-  callbacks: SSECallbacks,
-  abortSignal?: AbortSignal,
-  timeoutMs?: number,
-  authToken?: string
+  url: string, body: Record<string, unknown>, callbacks: SSECallbacks,
+  abortSignal?: AbortSignal, timeoutMs?: number, authToken?: string
 ): void {
   const token = authToken || useAuthStore.getState().token || undefined
-  const controller = new AbortController()
-  const timeoutId = timeoutMs ? setTimeout(() => controller.abort(), timeoutMs) : null
-
-  if (abortSignal) {
-    abortSignal.addEventListener('abort', () => controller.abort(), { once: true })
-  }
-
-  fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    body: JSON.stringify(body),
-    signal: controller.signal,
-  }).then(async (response) => {
-    if (timeoutId) clearTimeout(timeoutId)
-    if (!response.ok) {
-      const err = await response.json().catch(() => ({ detail: `HTTP ${response.status}` }))
-      callbacks.onError(err.detail || `HTTP ${response.status}`)
-      return
-    }
-
-    const reader = response.body?.getReader()
-    if (!reader) {
-      callbacks.onError('Empty SSE response body')
-      return
-    }
-
-    const decoder = new TextDecoder()
-    let buffer = ''
-
-    const handleEvent = (rawLine: string) => {
-      const trimmed = rawLine.trim()
-      if (!trimmed.startsWith('data:')) return false
-      try {
-        const data = JSON.parse(trimmed.slice(5).trim())
-        if (data.type === 'chunk') {
-          callbacks.onChunk(data.content ?? '')
-          return false
-        }
-        if (data.type === 'done') {
-          callbacks.onDone(data.session_id, data.message_id)
-          return true
-        }
-        if (data.type === 'error') {
-          callbacks.onError(data.detail ?? data.error ?? 'Unknown error')
-          return true
-        }
-      } catch {
-        // Ignore malformed SSE frames.
-      }
-      return false
-    }
-
-    const read = () => {
-      reader.read().then(({ done, value }) => {
-        if (done) {
-          if (buffer.trim()) {
-            handleEvent(buffer)
-          }
-          return
-        }
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split('\n')
-        buffer = lines.pop() ?? ''
-
-        for (const line of lines) {
-          if (handleEvent(line)) {
-            return
-          }
-        }
-
-        read()
-      }).catch((err: Error) => {
-        if (err.name === 'AbortError') {
-          callbacks.onAbort?.()
-          return
-        }
-        callbacks.onError(err.message || 'Network error')
-      })
-    }
-
-    read()
-  }).catch((err: Error) => {
-    if (timeoutId) clearTimeout(timeoutId)
-    if (err.name === 'AbortError') {
-      callbacks.onAbort?.()
-      return
-    }
-    callbacks.onError(err.message || 'Network error')
+  void streamSSE(url, body, callbacks, { signal: abortSignal, timeoutMs, token }).catch(() => {
+    // Consumer callback exceptions must not create another terminal notification.
   })
 }
 

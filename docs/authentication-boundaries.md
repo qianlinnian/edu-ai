@@ -17,6 +17,6 @@ $env:EDUAI_TEST_POSTGRES = '1'
 python -m pytest backend/integration/test_auth_registration_concurrency.py -q
 ```
 
-本轮未加入登录限流、密码重置、跨设备会话撤销或外部身份提供者。工作线程能释放事件循环，但不构成抗暴力破解措施。后续独立切片包括平台嵌入令牌的用途和课程范围限制，以及 SSE 断流后的单次终态通知与资源释放。
+本轮未加入登录限流、密码重置、跨设备会话撤销或外部身份提供者。工作线程能释放事件循环，但不构成抗暴力破解措施。平台嵌入令牌的用途和课程范围限制仍属后续独立切片。SSE 断流和连接资源的改进见：[聊天流生命周期](chat-stream-lifecycle.md)。
 
 设计依据：[OWASP 字段白名单与专用输入模型](https://cheatsheetseries.owasp.org/cheatsheets/Mass_Assignment_Cheat_Sheet.html)、[OWASP 统一认证错误](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html)。

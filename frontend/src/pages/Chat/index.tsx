@@ -12,12 +12,13 @@ import {
   chatAPI,
   courseAPI,
   fetchSSE,
-  createAbortController,
   getCourseAgentCapability,
   getErrorMessage,
   type CourseAgentCapability,
 } from '../../services/api'
 import { useSessionStore, type PersistedMessage } from '../../hooks/useChatSession'
+import { RequestScope } from '../../services/requestScope'
+import { applyEmptySessionHistory } from '../../services/chatHistory'
 
 // ===== 类型 =====
 interface CourseItem {
@@ -65,12 +66,12 @@ export default function Chat() {
   const [selectedCourse, setSelectedCourse] = useState<number>()
   const [loadingCourses, setLoadingCourses] = useState(false)
   const [loadingAgents, setLoadingAgents] = useState(false)
+  const [loadingSessions, setLoadingSessions] = useState(false)
   const [input, setInput] = useState('')
   const [sending, setSending] = useState(false)
   const [agentCapability, setAgentCapability] = useState<CourseAgentCapability | null>(null)
 
-  const abortControllerRef = useRef<AbortController | null>(null)
-  const loadingMsgIdRef = useRef<number>(0)
+  const streamScope = useRef(new RequestScope())
   const bottomRef = useRef<HTMLDivElement>(null)
 
   const activeSession = useMemo(
@@ -91,10 +92,14 @@ export default function Chat() {
   const resetMissingServerSession = useCallback((localId: number) => {
     updateSession(localId, (session) => ({
       ...session,
-      localId: Date.now(),
       serverSessionId: undefined,
     }))
   }, [updateSession])
+
+  useEffect(() => {
+    streamScope.current.cancel()
+    setSending(false)
+  }, [selectedCourse, activeId])
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -120,24 +125,29 @@ export default function Chat() {
   // 加载 Agent + 合并会话列表（切换课程时）
   useEffect(() => {
     if (!selectedCourseItem) return
-
+    let current = true
+    setAgents([])
+    setAgentCapability(null)
     setLoadingAgents(true)
+    setLoadingSessions(true)
     void getCourseAgentCapability(selectedCourseItem.id)
-      .then(setAgentCapability)
-      .catch(() => setAgentCapability(null))
+      .then((data) => { if (current) setAgentCapability(data) })
+      .catch(() => { if (current) setAgentCapability(null) })
     agentAPI
       .listInstances(selectedCourseItem.id)
-      .then(({ data }) => setAgents(data))
+      .then(({ data }) => { if (current) setAgents(data) })
       .catch((err: unknown) => {
+        if (!current) return
         message.error(getErrorMessage(err, '加载 Agent 列表失败，请检查后端服务是否正常运行'))
         setAgents([])
         setAgentCapability(null)
       })
-      .finally(() => setLoadingAgents(false))
+      .finally(() => { if (current) setLoadingAgents(false) })
 
     chatAPI
       .listSessions(selectedCourseItem.id)
       .then(({ data }: { data: ServerSession[] }) => {
+        if (!current) return
         // 从 store 实时读取，防止闭包旧值
         const currentSessions = useSessionStore.getState().sessions
         const currentActiveId = useSessionStore.getState().activeId
@@ -187,8 +197,11 @@ export default function Chat() {
         }
       })
       .catch((err: unknown) => {
+        if (!current) return
         message.error(getErrorMessage(err, '加载会话列表失败，请检查后端服务是否正常运行'))
       })
+      .finally(() => { if (current) setLoadingSessions(false) })
+    return () => { current = false }
   }, [selectedCourseItem?.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // 加载历史消息
@@ -196,22 +209,21 @@ export default function Chat() {
     if (!activeId) return
     const session = useSessionStore.getState().sessions.find((s) => s.localId === activeId)
     if (!session || !session.serverSessionId || session.messages.length > 0) return
-
+    let current = true
     chatAPI
       .getMessages(session.serverSessionId)
       .then(({ data }: { data: ServerMessage[] }) => {
-        upsertSession({
-          ...session,
-          messages: data.map((m) => ({ id: m.id, role: m.role as 'user' | 'assistant', content: m.content })),
-        })
+        if (!current) return
+        updateSession(session.localId, (fresh) => applyEmptySessionHistory(fresh, session.serverSessionId!,
+          data.map((m) => ({ id: m.id, role: m.role as 'user' | 'assistant', content: m.content }))))
       })
       .catch((err: unknown) => {
+        if (!current) return
         message.error(getErrorMessage(err, '加载历史消息失败，请检查后端服务是否正常运行'))
-        upsertSession({
-          ...session,
-          messages: [{ id: Date.now(), role: 'assistant', content: '加载历史消息失败，请刷新重试。' }],
-        })
+        updateSession(session.localId, (fresh) => applyEmptySessionHistory(fresh, session.serverSessionId!,
+          [{ id: Date.now(), role: 'assistant', content: '加载历史消息失败，请刷新重试。' }]))
       })
+    return () => { current = false }
   }, [activeId, storeRemoveSession]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const createSession = useCallback(() => {
@@ -263,6 +275,7 @@ export default function Chat() {
     const agentsNow = agents
     const selCourse = coursesNow.find((c) => c.id === selectedCourse)
     const selAgent = agentsNow.find((a) => a.is_active) ?? null
+    if (loadingAgents || loadingSessions || currentSession.courseId !== selectedCourse || selAgent?.course_id !== selectedCourse) return
     if (!selCourse || !selAgent) {
       message.warning(!selCourse ? '请先选择课程' : '当前课程还没有可用答疑 Agent，请先在 Agent Builder 中创建')
       return
@@ -278,7 +291,6 @@ export default function Chat() {
 
     const userMsgId = Date.now()
     const loadingMsgId = userMsgId + 1
-    loadingMsgIdRef.current = loadingMsgId
 
     upsertSession({
       ...currentSession,
@@ -291,7 +303,11 @@ export default function Chat() {
       ],
     })
 
-    abortControllerRef.current = createAbortController()
+    const localId = currentSession.localId
+    const request = streamScope.current.start(() => {
+      updateSession(localId, (session) => ({ ...session, messages: session.messages.map((m) =>
+        m.id === loadingMsgId ? { ...m, content: m.content || '已取消本次回答。', loading: false } : m) }))
+    })
 
     fetchSSE(
       chatAPI.sendStreamUrl,
@@ -303,34 +319,37 @@ export default function Chat() {
       },
       {
         onChunk: (content: string) => {
-          const sid = useSessionStore.getState().activeId
-          if (sid === null) return
+          if (!request.isCurrent()) return
+          const sid = localId
           updateSession(sid, (s) => ({
             ...s,
             messages: s.messages.map((m: PersistedMessage) =>
-              m.id === loadingMsgIdRef.current
+              m.id === loadingMsgId
                 ? { ...m, content: (m.content as string) + content, loading: false }
                 : m
             ),
           }))
         },
         onDone: (serverSessId: number, msgId: number) => {
-          const sid = useSessionStore.getState().activeId
+          if (!request.isCurrent()) return
+          request.finish()
+          const sid = localId
           if (sid !== null) {
             updateSession(sid, (s) => ({
               ...s,
               serverSessionId: serverSessId,
               messages: s.messages.map((m: PersistedMessage) =>
-                m.id === loadingMsgIdRef.current ? { ...m, id: msgId, loading: false } : m
+                m.id === loadingMsgId ? { ...m, id: msgId, loading: false } : m
               ),
             }))
           }
-          abortControllerRef.current = null
           setSending(false)
         },
         onError: (detail: string) => {
+          if (!request.isCurrent()) return
+          request.finish()
           if (/session not found/i.test(detail)) {
-            const sid = useSessionStore.getState().activeId
+            const sid = localId
             if (sid !== null) {
               resetMissingServerSession(sid)
             }
@@ -347,42 +366,41 @@ export default function Chat() {
               ? `问答失败：${detail}`
               : '后端服务未响应，请检查后端服务是否正常运行'
 
-          const sid = useSessionStore.getState().activeId
+          const sid = localId
           if (sid !== null) {
             updateSession(sid, (s) => ({
               ...s,
               messages: s.messages.map((m: PersistedMessage) =>
-                m.id === loadingMsgIdRef.current ? { ...m, content: errMsg, loading: false } : m
+                m.id === loadingMsgId ? { ...m, content: errMsg, loading: false } : m
               ),
             }))
           }
           message.error(errMsg, 8)
-          abortControllerRef.current = null
           setSending(false)
         },
         onAbort: () => {
-          const sid = useSessionStore.getState().activeId
+          if (!request.isCurrent()) return
+          request.finish()
+          const sid = localId
           if (sid !== null) {
             updateSession(sid, (s) => ({
               ...s,
               messages: s.messages.map((m: PersistedMessage) =>
-                m.id === loadingMsgIdRef.current ? { ...m, content: '已取消本次回答。', loading: false } : m
+                m.id === loadingMsgId ? { ...m, content: '已取消本次回答。', loading: false } : m
               ),
             }))
           }
-          abortControllerRef.current = null
           setSending(false)
         },
       },
-      abortControllerRef.current.signal,
-      10_000
+      request.signal
     )
-  }, [input, sending, resetMissingServerSession, agentCapability])
+  }, [input, sending, resetMissingServerSession, agentCapability, courses, agents, selectedCourse, loadingAgents, loadingSessions, upsertSession, updateSession])
 
   // 清理
   useEffect(() => {
     return () => {
-      abortControllerRef.current?.abort()
+      streamScope.current.cancel()
     }
   }, [])
 
@@ -427,7 +445,7 @@ export default function Chat() {
             block
             size="small"
             onClick={createSession}
-            disabled={!selectedCourseItem}
+            disabled={!selectedCourseItem || loadingSessions}
             style={{ borderRadius: 6 }}
           >
             新建对话
@@ -618,7 +636,7 @@ export default function Chat() {
               <Button
                 danger
                 icon={<CloseOutlined />}
-                onClick={() => abortControllerRef.current?.abort()}
+                onClick={() => streamScope.current.abort()}
                 style={{ height: 40, width: 60, borderRadius: 10 }}
               />
             ) : (

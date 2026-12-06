@@ -5,8 +5,9 @@ import ReactMarkdown from 'react-markdown'
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter'
 import { vscDarkPlus } from 'react-syntax-highlighter/dist/esm/styles/prism'
 import { useSearchParams } from 'react-router-dom'
-import { agentAPI, chatAPI, courseAPI, createAbortController, fetchSSE, getErrorMessage } from '../../services/api'
+import { agentAPI, chatAPI, courseAPI, fetchSSE, getErrorMessage } from '../../services/api'
 import { useAuthStore } from '../../hooks/useAuthStore'
+import { RequestScope } from '../../services/requestScope'
 
 interface CourseItem {
   id: number
@@ -54,13 +55,14 @@ export default function Widget() {
   const [streaming, setStreaming] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const abortControllerRef = useRef<AbortController | null>(null)
+  const streamScope = useRef(new RequestScope())
+  const loadScope = useRef(new RequestScope())
+  const previousAuthToken = useRef<string | null>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
-  const loadingMsgIdRef = useRef<number>(0)
   const sessionIdRef = useRef<number | null>(null)
 
   const activeAgent = useMemo(
-    () => agents.find((item) => item.is_active) ?? agents[0] ?? null,
+    () => agents.find((item) => item.is_active) ?? null,
     [agents]
   )
 
@@ -70,46 +72,50 @@ export default function Widget() {
     setError(null)
   }
 
-  const loadAgents = async (nextCourseId: number) => {
-    if (!authToken) return
-    setLoadingAgents(true)
-    try {
-      const { data } = await agentAPI.listInstances(nextCourseId, authToken)
-      setAgents(data)
-    } catch (err) {
-      setAgents([])
-      setError(getErrorMessage(err, '加载课程 Agent 失败'))
-    } finally {
-      setLoadingAgents(false)
-    }
-  }
-
   useEffect(() => {
+    streamScope.current.cancel()
+    setStreaming(false)
+    setAgents([])
+    if (previousAuthToken.current !== authToken) {
+      setCourses([])
+      setInput('')
+      previousAuthToken.current = authToken
+    }
+    setCourseName('AI 助手')
+    resetConversation('AI 助手')
+    const load = loadScope.current.start()
+    setLoadingCourses(true)
+    setLoadingAgents(true)
     if (!authToken) {
       setError('缺少嵌入访问令牌，请从平台嵌入入口重新打开。')
-      return
-    }
-
-    const loadData = async () => {
-      setLoadingCourses(true)
-      try {
-        const [{ data: courseData }, { data: currentCourse }] = await Promise.all([
-          courseAPI.list(authToken),
-          courseAPI.get(courseIdState, authToken),
-        ])
-        setCourses(courseData)
+      setLoadingCourses(false)
+      setLoadingAgents(false)
+    } else {
+      const courseList = courseAPI.list(authToken).then(({ data }) => {
+        if (load.isCurrent()) setCourses(data)
+      }).catch((err) => {
+        if (load.isCurrent()) setError(getErrorMessage(err, '加载课程列表失败'))
+      })
+      const context = Promise.all([
+        courseAPI.get(courseIdState, authToken), agentAPI.listInstances(courseIdState, authToken),
+      ]).then(([{ data: currentCourse }, { data: agentData }]) => {
+        if (!load.isCurrent()) return
         setCourseName(currentCourse.name)
+        setAgents(agentData)
         resetConversation(currentCourse.name)
-      } catch (err) {
-        setError(getErrorMessage(err, '加载课程信息失败'))
-      } finally {
+      }).catch((err) => {
+        if (load.isCurrent()) setError(getErrorMessage(err, '加载课程信息或 Agent 失败'))
+      })
+      void Promise.allSettled([courseList, context]).then(() => {
+        if (!load.isCurrent()) return
         setLoadingCourses(false)
-      }
-
-      await loadAgents(courseIdState)
+        setLoadingAgents(false)
+      })
     }
-
-    void loadData()
+    return () => {
+      loadScope.current.cancel()
+      streamScope.current.cancel()
+    }
   }, [authToken, courseIdState])
 
   useEffect(() => {
@@ -117,17 +123,17 @@ export default function Widget() {
   }, [messages.length, error])
 
   const stopStream = () => {
-    abortControllerRef.current?.abort()
+    streamScope.current.abort()
   }
 
   const send = () => {
     const text = input.trim()
-    if (!text || streaming) return
+    if (!text || streaming || loadingAgents || loadingCourses) return
     if (!authToken) {
       setError('缺少嵌入访问令牌，请从平台嵌入入口重新打开。')
       return
     }
-    if (!activeAgent) {
+    if (!activeAgent || activeAgent.course_id !== courseIdState) {
       setError('当前课程没有可用的答疑 Agent，请联系教师先发布课程 Agent。')
       return
     }
@@ -138,7 +144,6 @@ export default function Widget() {
 
     const userMessageId = Date.now()
     const loadingMessageId = userMessageId + 1
-    loadingMsgIdRef.current = loadingMessageId
 
     setMessages((prev) => [
       ...prev,
@@ -146,7 +151,7 @@ export default function Widget() {
       { id: loadingMessageId, role: 'assistant', content: '', loading: true },
     ])
 
-    abortControllerRef.current = createAbortController()
+    const request = streamScope.current.start()
     let contentBuffer = ''
 
     fetchSSE(
@@ -159,42 +164,49 @@ export default function Widget() {
       },
       {
         onChunk: (chunk) => {
+          if (!request.isCurrent()) return
           contentBuffer += chunk
           setMessages((prev) =>
             prev.map((item) =>
-              item.id === loadingMsgIdRef.current ? { ...item, content: contentBuffer, loading: false } : item
+              item.id === loadingMessageId ? { ...item, content: contentBuffer, loading: false } : item
             )
           )
         },
         onDone: (sessionId, messageId) => {
+          if (!request.isCurrent()) return
+          request.finish()
           sessionIdRef.current = sessionId
           setMessages((prev) =>
             prev.map((item) =>
-              item.id === loadingMsgIdRef.current ? { ...item, id: messageId, loading: false } : item
+              item.id === loadingMessageId ? { ...item, id: messageId, loading: false } : item
             )
           )
           setStreaming(false)
         },
         onError: (detail) => {
+          if (!request.isCurrent()) return
+          request.finish()
           const messageText = detail || '问答失败，请稍后重试'
           setError(messageText)
           setMessages((prev) =>
             prev.map((item) =>
-              item.id === loadingMsgIdRef.current ? { ...item, content: messageText, loading: false } : item
+              item.id === loadingMessageId ? { ...item, content: messageText, loading: false } : item
             )
           )
           setStreaming(false)
         },
         onAbort: () => {
+          if (!request.isCurrent()) return
+          request.finish()
           setMessages((prev) =>
             prev.map((item) =>
-              item.id === loadingMsgIdRef.current ? { ...item, content: '已取消本次回答。', loading: false } : item
+              item.id === loadingMessageId ? { ...item, content: '已取消本次回答。', loading: false } : item
             )
           )
           setStreaming(false)
         },
       },
-      abortControllerRef.current.signal,
+      request.signal,
       undefined,
       authToken
     )
@@ -228,6 +240,9 @@ export default function Widget() {
           value={courseIdState}
           loading={loadingCourses}
           onChange={(value) => {
+            streamScope.current.cancel()
+            setStreaming(false)
+            setAgents([])
             const nextCourse = courses.find((item) => item.id === value)
             setCourseIdState(value)
             setCourseName(nextCourse?.name ?? 'AI 助手')
@@ -336,7 +351,7 @@ export default function Widget() {
             placeholder="输入问题..."
             autoSize={{ minRows: 1, maxRows: 3 }}
             style={{ borderRadius: 8, fontSize: 13, flex: 1 }}
-            disabled={streaming || !authToken}
+            disabled={streaming || !authToken || loadingCourses || loadingAgents || !activeAgent}
           />
           {streaming ? (
             <Button
@@ -350,7 +365,7 @@ export default function Widget() {
               type="primary"
               icon={<SendOutlined />}
               onClick={send}
-              disabled={!input.trim() || !authToken}
+              disabled={!input.trim() || !authToken || loadingCourses || loadingAgents || !activeAgent}
               style={{
                 height: 36,
                 width: 44,
